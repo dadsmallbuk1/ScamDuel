@@ -232,7 +232,7 @@ impl Mines {
                 };
                 if k.a && ready {
                     let bet = BETS[self.bet_i];
-                    match duel::open_bet(bet, "mines", cash) {
+                    match duel::open_bet(bet, None, "mines", cash) {
                         Ok(ticket) => {
                             let mut mines = 0u32;
                             while mines.count_ones() < self.count() {

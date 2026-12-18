@@ -672,7 +672,7 @@ fn run() {
                             sound::play(Snd::UiBack, 0.5, 0.0);
                         } else if p_a {
                             let bet = BETS[bet_i];
-                            match duel::open_bet(bet, "slots", &mut cash) {
+                            match duel::open_bet(bet, None, "slots", &mut cash) {
                                 Ok(ticket) => {
                                     let result = [rng.sym(), rng.sym(), rng.sym()];
                                     let win = slots::multiplier(result) * bet;

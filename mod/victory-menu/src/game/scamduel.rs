@@ -203,10 +203,13 @@ pub(super) fn max_win_for(bet: u32, cash: Option<i64>) -> Result<u32, String> {
     Ok(max.min(i64::from(u32::MAX)) as u32)
 }
 
-/// Places `bet`: takes it from the balance the phone knows, sends it to the game, and holds its max win.
-pub(super) fn open_bet(bet: u32, what: &'static str, cash: &mut Option<i64>) -> Result<Ticket, String> {
+/// Places `bet`: takes it from the balance the phone knows, sends it to the game, and holds its max win:
+/// the limits' room, or less where the game can't pay more (`top`, the most this bet could ever win). A
+/// game that has several bets in play at once (Plinko's balls) must pass `top`, or the first bet would
+/// hold all the room and refuse the rest.
+pub(super) fn open_bet(bet: u32, top: Option<u32>, what: &'static str, cash: &mut Option<i64>) -> Result<Ticket, String> {
     let max_win = match max_win_for(bet, *cash) {
-        Ok(m) => m,
+        Ok(m) => top.map_or(m, |t| m.min(t.max(bet))),
         Err(e) => {
             sound::play(Snd::Denied, 0.6, 0.0);
             return Err(e);
@@ -577,7 +580,9 @@ impl Plinko {
                 sound::play(Snd::Denied, 0.45, 0.0);
             } else {
                 let bet = BETS[self.bet_i];
-                match open_bet(bet, "plinko", cash) {
+                // Each ball holds only what it can pay: the board's best bucket.
+                let top = (TABLES[self.risk].iter().cloned().fold(0.0, f32::max) * bet as f32).ceil() as u32;
+                match open_bet(bet, Some(top), "plinko", cash) {
                     Ok(ticket) => {
                         let mut rights = [false; ROWS];
                         for r in &mut rights {
@@ -848,7 +853,7 @@ impl Rocket {
                 Phase::Crashed { at, .. } if at.elapsed().as_secs_f32() < RELAUNCH_AFTER => {}
                 _ => {
                     let bet = BETS[self.bet_i];
-                    match open_bet(bet, "rocket", cash) {
+                    match open_bet(bet, None, "rocket", cash) {
                         Ok(ticket) => {
                             let forced = FORCE_CRASH.swap(0, Ordering::AcqRel);
                             let crash = if forced > 0 { f64::from(forced) / 100.0 } else { crash_point(rng.unit()) };
@@ -1168,5 +1173,10 @@ mod limit_tests {
         set_profit(0);
         assert!(max_win_for(1000, Some(500)).is_err());
         assert!(max_win_for(1000, None).is_err());
+        // Plinko holds one ball's best bucket, not the whole pocket's room: a second
+        // $100 ball on Medium (33x, $3,300 held) still drops with $2,654 in hand.
+        ledger().reserved = 3_300;
+        assert!(max_win_for(100, Some(2_554)).is_ok());
+        ledger().reserved = 0;
     }
 }

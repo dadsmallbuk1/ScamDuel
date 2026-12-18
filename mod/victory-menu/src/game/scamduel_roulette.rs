@@ -265,7 +265,7 @@ impl Roulette {
                 self.message_colour = GREY;
                 sound::play(Snd::Denied, 0.45, 0.0);
             } else {
-                match duel::open_bet(total, "roulette", cash) {
+                match duel::open_bet(total, None, "roulette", cash) {
                     Ok(ticket) => {
                         let result = WHEEL[rng.below(37) as usize];
                         let at = WHEEL.iter().position(|&n| n == result).unwrap_or(0) as f32;
