@@ -366,6 +366,8 @@ pub(super) const SP_MINE: u16 = 33;
 pub(super) const SP_MINES_ICON: u16 = 34;
 pub(super) const SP_ROULETTE_ICON: u16 = 35;
 pub(super) const SP_CHIP: u16 = 36;
+pub(super) const SP_COIN: u16 = 37;
+pub(super) const SP_SPARKLE: u16 = 38;
 
 macro_rules! art {
     ($name:literal) => {
@@ -414,6 +416,8 @@ pub(super) fn load_sprites() {
             art!("mines_icon"),
             art!("roulette_icon"),
             art!("chip"),
+            art!("coin"),
+            art!("sparkle"),
         ]);
     });
 }

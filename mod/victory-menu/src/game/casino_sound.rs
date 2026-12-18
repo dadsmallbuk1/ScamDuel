@@ -51,6 +51,13 @@ pub(crate) enum Snd {
     WheelLoop,
     BallHop,
     Chip,
+    FxNice,
+    FxBig,
+    FxMega,
+    FxTick,
+    FxThud,
+    DrumRoll,
+    Heartbeat,
 }
 
 macro_rules! snd {
@@ -59,7 +66,7 @@ macro_rules! snd {
     };
 }
 
-static SOUNDS: [&[u8]; 28] = [
+static SOUNDS: [&[u8]; 35] = [
     snd!("power_on"),
     snd!("power_off"),
     snd!("spin_start"),
@@ -88,6 +95,13 @@ static SOUNDS: [&[u8]; 28] = [
     snd!("wheel_loop"),
     snd!("ball_hop"),
     snd!("chip"),
+    snd!("fx_nice"),
+    snd!("fx_big"),
+    snd!("fx_mega"),
+    snd!("fx_tick"),
+    snd!("fx_thud"),
+    snd!("drumroll"),
+    snd!("heartbeat"),
 ];
 
 fn frames_of(snd: usize) -> usize {

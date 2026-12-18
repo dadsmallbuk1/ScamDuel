@@ -223,6 +223,29 @@ pub(super) fn open_bet(bet: u32, top: Option<u32>, what: &'static str, cash: &mu
     Ok(Ticket { id, bet, max_win })
 }
 
+/// Today's wins for the lobby: profitable wins per game (in [`GAMES`] order), and the best one (amount, game).
+static TODAY: Mutex<([u32; 5], u32, usize)> = Mutex::new(([0; 5], 0, 0));
+
+/// Counts a profitable win of `paid` on the game `what` starts with ("plinko 4x ...").
+fn note_win(what: &str, paid: u32) {
+    let game = what.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    let Some(i) = GAMES.iter().position(|g| g.0.to_ascii_lowercase() == game) else { return };
+    let mut t = TODAY.lock().unwrap_or_else(|e| e.into_inner());
+    t.0[i] += 1;
+    if paid > t.1 {
+        t.1 = paid;
+        t.2 = i;
+    }
+}
+
+/// For previews: a day with a few wins on the books.
+#[cfg(test)]
+pub(super) fn preview_today() {
+    note_win("plinko 4x on 100", 400);
+    note_win("plinko 24x on 100", 2_400);
+    note_win("rocket cash out", 300);
+}
+
 /// Settles a bet that won `win` (0: lost): pays at most its max win; answers what was paid.
 pub(super) fn settle(t: Ticket, win: u32, what: String, cash: &mut Option<i64>) -> u32 {
     let mut l = ledger();
@@ -235,6 +258,10 @@ pub(super) fn settle(t: Ticket, win: u32, what: String, cash: &mut Option<i64>) 
     let paid = win.min(t.max_win);
     l.profit += i64::from(paid);
     drop(l);
+    super::scamduel_fx::result(t.bet, paid);
+    if paid > t.bet {
+        note_win(&what, paid);
+    }
     if paid < win {
         slots::log(&format!("scamduel {what}: win {win} held to the max win {}", t.max_win));
     }
@@ -256,6 +283,7 @@ pub(super) fn day_tick() {
     {
         slots::log(&format!("scamduel: a new in-game day (profit was {})", l.profit));
         l.profit = 0;
+        *TODAY.lock().unwrap_or_else(|e| e.into_inner()) = ([0; 5], 0, 0);
     }
     l.hour = Some(h);
 }
@@ -415,15 +443,43 @@ pub(super) fn lobby_cmds(sel: usize, cash: Option<i64>, pad: bool, open: f32, pu
     d.bold(lx + slots::est(label, 16.0, false) + 18.0, by + 8.0, text, 32.0, WHITE);
     d.centred(mid, by + 66.0, "Real cash. Instant payouts. Zero regrets.*", 19.0, [205, 212, 232, 255]);
     let left = day_left();
-    let (line, c) = if left > 0 {
+    let today = *TODAY.lock().unwrap_or_else(|e| e.into_inner());
+    let (line, c) = if left > 0 && today.1 > 0 {
+        (format!("Best win today: {} on {}   |   Win limit: {} left", money(f64::from(today.1)), GAMES[today.2].0, money(left as f64)), [150, 160, 190, 255])
+    } else if left > 0 {
         (format!("Daily win limit: {} left", money(left as f64)), [150, 160, 190, 255])
     } else {
         ("Daily win limit reached. Come back tomorrow.".to_string(), RED)
     };
     d.centred(mid, by + 94.0, &line, 15.0, c);
     d.rect(0.0, 236.0, W as f32, 3.0, GREEN);
-    d.bold(30.0, 254.0, "ORIGINALS", 19.0, GREEN);
-    d.text(W as f32 - 30.0 - slots::est("5 games", 17.0, false), 256.0, "5 games", 17.0, [150, 160, 190, 255]);
+    // Live wins from "other players" scrolling by (all made up, like the rest of the city).
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    let (tx0, tx1) = (160.0, W as f32 - 20.0);
+    let mut x = tx1 - ((secs * 55.0) % 4000.0) as f32;
+    let mut k = 0u32;
+    while x < tx1 && k < 60 {
+        let (who, amount, game) = ticker_entry(k);
+        let parts = [(who.to_string(), [205, 212, 232, 255], false), (" won ".to_string(), [130, 138, 165, 255], false), (money(f64::from(amount)), GOLD, true), (format!(" on {game}"), [130, 138, 165, 255], false), ("    |    ".to_string(), [70, 80, 110, 255], false)];
+        for (s, c, b) in parts {
+            let w = slots::est(&s, 16.0, b);
+            if x + w > tx0 && x < tx1 {
+                if b { d.bold(x, 258.0, s, 16.0, c) } else { d.text(x, 258.0, s, 16.0, c) }
+            }
+            x += w;
+        }
+        k += 1;
+    }
+    // The ends of the ticker fade into the background (and cover what ran past).
+    d.rect(0.0, 244.0, tx0, 40.0, BG);
+    d.rect(tx1, 244.0, W as f32 - tx1, 40.0, BG);
+    for j in 0..6 {
+        d.rect(tx0 + j as f32 * 6.0, 244.0, 6.0, 40.0, slots::fade(BG, 1.0 - j as f32 / 6.0));
+        d.rect(tx1 - (j + 1) as f32 * 6.0, 244.0, 6.0, 40.0, slots::fade(BG, 1.0 - j as f32 / 6.0));
+    }
+    d.bold(30.0, 254.0, "LIVE WINS", 19.0, GREEN);
+    // The game with the most wins today is HOT.
+    let hot_game = today.0.iter().enumerate().max_by_key(|&(_, &n)| n).filter(|&(_, &n)| n > 0).map(|(i, _)| i);
     // The games.
     let (cx, cw, ch, gap) = (24.0, W as f32 - 48.0, 108.0, 8.0);
     let icons = [slots::SP_SEVEN, slots::SP_PLINKO_ICON, slots::SP_ROCKET, slots::SP_MINES_ICON, slots::SP_ROULETTE_ICON];
@@ -442,6 +498,12 @@ pub(super) fn lobby_cmds(sel: usize, cash: Option<i64>, pad: bool, open: f32, pu
         d.image(tx0 + (tile - pic) / 2.0 * KX, y + (ch - pic) / 2.0, pic * KX, pic, icons[i], 1.0, [0.0; 4]);
         let tx = tx0 + tile * KX + 20.0;
         d.bold(tx, y + 18.0, *name, 34.0, WHITE);
+        if hot_game == Some(i) {
+            let bx = tx + slots::est(name, 34.0, true) + 12.0;
+            let bw = slots::est("HOT", 14.0, true) + 14.0;
+            d.rect(bx, y + 26.0, bw, 22.0, [255, 90, 40, (200.0 + 55.0 * pulse) as u8]);
+            d.bold(bx + 7.0, y + 28.0, "HOT", 14.0, WHITE);
+        }
         d.text(tx, y + 66.0, *line, 19.0, if hot { [150, 255, 200, 255] } else { [185, 195, 220, 255] });
         if hot {
             let pw = 78.0;
@@ -458,6 +520,20 @@ pub(super) fn lobby_cmds(sel: usize, cash: Option<i64>, pad: bool, open: f32, pu
         controls(&mut d, &[(&[(slots::SP_KEYCAP, 1.0)], "Play (Enter)"), (&[(slots::SP_KEYCAP, 1.0)], "Close (Backspace)")]);
     }
     d.cmds
+}
+
+/// The `k`th made-up win in the lobby's ticker: who, how much, where.
+fn ticker_entry(k: u32) -> (&'static str, u32, &'static str) {
+    const WHO: [&str; 16] = [
+        "xXJuiceboxXx", "BigTuna69", "LeonidaLarry", "CryptoChad", "MuscleMommy", "ViceViceBaby", "GatorGrandpa", "DegenDanny",
+        "SunburntSteve", "OnlyFlans", "SwampKing", "TanLinesTina", "BoatDad420", "MiamiMikey", "Kayla.exe", "RentMoneyRon",
+    ];
+    let h = k.wrapping_mul(2_654_435_761) ^ 0x5bd1_e995;
+    let game = GAMES[(h % 5) as usize].0;
+    // Mostly modest, now and then a big one (the big ones are what you remember).
+    let base = [120, 250, 480, 900, 1_600, 3_200, 7_500, 15_000][((h >> 8) % 8) as usize];
+    let amount = base + ((h >> 16) % 97) * 10;
+    (WHO[((h >> 4) % 16) as usize], amount, game)
 }
 
 // ---------------------------------------------------------------- Plinko
@@ -533,6 +609,8 @@ pub(super) struct Plinko {
     /// Landings' labels rising from their buckets: (bucket, text, colour, when).
     floats: Vec<(usize, String, [u8; 4], Instant)>,
     rng_pitch: u32,
+    /// The board's clock (the edge buckets' shimmer).
+    born: Instant,
 }
 
 impl Plinko {
@@ -548,6 +626,7 @@ impl Plinko {
             drops: 0,
             floats: Vec::new(),
             rng_pitch: 0x9E37,
+            born: Instant::now(),
         }
     }
 
@@ -647,18 +726,17 @@ impl Plinko {
                 _ => quip(&["Shrinkage  {}", "Limp drop  {}", "Cold water, huh?  {}"], &amount),
             };
             self.message = format!("{m}x  {line}");
-            self.message_colour = if m >= 1.0 { GOLD } else { GREY };
-            let colour = if m >= 10.0 { GOLD } else if m >= 1.0 { GREEN } else { GREY };
+            // Only a profit looks like a win (1.0x is the bet back; under it, a loss).
+            self.message_colour = if win > b.bet { GOLD } else { GREY };
+            let colour = if m >= 10.0 { GOLD } else if win > b.bet { GREEN } else { GREY };
             self.floats.push((b.bucket, format!("{m}x"), colour, Instant::now()));
             if on_screen {
                 let pan = ((b.bucket as f32 - ROWS as f32 / 2.0) / 7.0).clamp(-0.8, 0.8);
                 sound::play(Snd::PlinkoLand, 0.45, pan);
-                match m {
-                    m if m >= 10.0 => sound::play(Snd::WinBig, 0.8, 0.0),
-                    m if m >= 2.0 => sound::play(Snd::WinSmall, 0.6, pan),
-                    m if m >= 1.0 => sound::play(Snd::Coin, 0.45, pan),
-                    _ => 0,
-                };
+                // 2x and up: the jingles are ScamDuel's (`scamduel_fx`); a small profit gets a coin.
+                if win > b.bet && m < 2.0 {
+                    sound::play(Snd::Coin, 0.45, pan);
+                }
             }
         }
     }
@@ -694,29 +772,64 @@ impl Plinko {
             let x = mid + (i as f32 - ROWS as f32 / 2.0) * DX - DX / 2.0 + 2.0;
             let edge = (i as f32 - ROWS as f32 / 2.0).abs() / (ROWS as f32 / 2.0);
             let c = [255, (215.0 - 160.0 * edge) as u8, (70.0 - 30.0 * edge) as u8, 255];
-            let lift = self.lit[i].map_or(0.0, |t| (1.0 - t.elapsed().as_secs_f32() / 0.35).max(0.0) * 8.0);
-            if lift > 0.0 {
-                d.rect(x - 3.0, by + lift - 3.0, DX + 2.0, 46.0, slots::fade(WHITE, lift / 8.0 * 0.7));
+            // A hit bucket bounces: down, then back up past its place, then settles.
+            let lift = self.lit[i].map_or(0.0, |t| {
+                let e = t.elapsed().as_secs_f32();
+                if e < 0.5 { (e * 22.0).sin() * 9.0 * (1.0 - e / 0.5) } else { 0.0 }
+            });
+            let glow = self.lit[i].map_or(0.0, |t| (1.0 - t.elapsed().as_secs_f32() / 0.6).max(0.0));
+            if glow > 0.0 {
+                let gs = 90.0;
+                d.image(x + (DX - 4.0) / 2.0 - gs / 2.0 * KX, by + 20.0 - gs / 2.0, gs * KX, gs, slots::SP_GLOW, glow, [0.0; 4]);
+                d.rect(x - 3.0, by + lift - 3.0, DX + 2.0, 46.0, slots::fade(WHITE, glow * 0.7));
             }
             d.rect(x, by + lift, DX - 4.0, 40.0, c);
+            // The jackpot buckets shimmer: a light band sweeping down them now and then.
+            if m >= 10.0 {
+                let ph = (self.born.elapsed().as_secs_f32() * 0.9 + i as f32 * 0.13).fract();
+                if ph < 0.4 {
+                    let sy = by + lift + ph / 0.4 * 40.0;
+                    d.rect(x, (sy - 5.0).max(by + lift), DX - 4.0, 8.0, slots::fade(WHITE, 0.45 * (1.0 - ph / 0.4)));
+                }
+            }
             let label = if m >= 10.0 { format!("{m}") } else { format!("{m:.1}") };
             let size = if label.len() >= 4 { 12.0 } else { 14.0 };
             let tw = slots::est(&label, size, true);
             d.bold(x + (DX - 4.0 - tw) / 2.0, by + lift + 12.0, label, size, [30, 10, 10, 255]);
         }
-        // Landings' labels, rising and fading.
+        // Landings' labels, rising and fading (a win's pops in big first).
         for (bucket, text, colour, at) in &self.floats {
             let t = at.elapsed().as_secs_f32();
             let x = mid + (*bucket as f32 - ROWS as f32 / 2.0) * DX;
-            let size = if *colour == GOLD { 26.0 } else { 20.0 };
+            let pop = if *colour == GREY { 1.0 } else { 1.0 + 0.5 * (1.0 - t / 0.25).max(0.0) };
+            let size = if *colour == GOLD { 30.0 } else if *colour == GREEN { 22.0 } else { 17.0 } * pop;
             let tw = slots::est(text, size, true);
             let a = (1.0 - (t - 0.6).max(0.0) / 0.5).clamp(0.0, 1.0);
             d.bold(x - tw / 2.0, by - 34.0 - t * 60.0, text.clone(), size, slots::fade(*colour, a));
         }
-        // Balls.
+        // Balls: the pegs each has just hit flash, and a fading trail follows it.
         let ball = 20.0;
         for b in &self.balls {
-            let (x, y, _) = b.at(b.started.elapsed().as_secs_f32());
+            let t = b.started.elapsed().as_secs_f32();
+            let hit = (t / HOP).floor() as usize; // pegs hit so far
+            for r in 0..hit.min(ROWS) {
+                let since = t - (r + 1) as f32 * HOP;
+                if (0.0..0.3).contains(&since) {
+                    let (px, _, _) = b.at((r + 1) as f32 * HOP);
+                    let py = TOP + r as f32 * DY;
+                    let a = 1.0 - since / 0.3;
+                    let gs = 34.0;
+                    d.image(px - gs / 2.0 * KX, py - gs / 2.0, gs * KX, gs, slots::SP_GLOW, a * 0.9, [0.0; 4]);
+                    let ps = peg * (1.0 + 0.6 * a);
+                    d.image(px - ps / 2.0 * KX, py - ps / 2.0, ps * KX, ps, slots::SP_PEG, 1.0, [0.0; 4]);
+                }
+            }
+            for k in (1..=5).rev() {
+                let (tx, ty, _) = b.at((t - k as f32 * 0.018).max(0.0));
+                let s = ball * (1.0 - k as f32 * 0.12);
+                d.image(tx - s / 2.0 * KX, ty - s / 2.0, s * KX, s, slots::SP_BALL, 0.35 * (1.0 - k as f32 / 6.0), [0.0; 4]);
+            }
+            let (x, y, _) = b.at(t);
             d.image(x - ball / 2.0 * KX, y - ball / 2.0, ball * KX, ball, slots::SP_BALL, 1.0, [0.0; 4]);
         }
         // Meters and the last landings.
@@ -725,7 +838,7 @@ impl Plinko {
         meter(&mut d, 30.0, my, hw, "BET", &money(f64::from(BETS[self.bet_i])), WHITE);
         max_tag(&mut d, 30.0, my, hw, BETS[self.bet_i], cash, None, false);
         let last = self.recent.first().map_or("-".into(), |&(_, w)| if w > 0 { money(f64::from(w)) } else { "$0".into() });
-        meter(&mut d, 30.0 + hw + 12.0, my, hw, "LAST WIN", &last, if self.recent.first().is_some_and(|r| r.0 >= 1.0) { GOLD } else { WHITE });
+        meter(&mut d, 30.0 + hw + 12.0, my, hw, "LAST WIN", &last, if self.recent.first().is_some_and(|r| r.0 > 1.0) { GOLD } else { WHITE });
         d.centred(mid, my + 92.0, &self.message, 24.0, self.message_colour);
         if pad {
             controls(&mut d, &[(&[(slots::SP_A, 1.0)], "Drop"), (&[(slots::SP_LB, 1.5), (slots::SP_RB, 1.5)], "Bet"), (&[(slots::SP_DPAD_LEFT, 1.0), (slots::SP_DPAD_RIGHT, 1.0)], "Risk"), (&[(slots::SP_B, 1.0)], "Back")]);
@@ -777,11 +890,14 @@ pub(super) struct Rocket {
     message: String,
     message_colour: [u8; 4],
     pub(super) rounds: u32,
+    /// When this round cashed out (the stamp pops in), and when the next heartbeat is due (seconds into the round).
+    cashed_at: Option<Instant>,
+    next_beat: f32,
 }
 
 impl Rocket {
     pub(super) fn new() -> Rocket {
-        Rocket { bet_i: 3, rung: 1, phase: Phase::Ready, history: Vec::new(), message: String::new(), message_colour: GREY, rounds: 0 }
+        Rocket { bet_i: 3, rung: 1, phase: Phase::Ready, history: Vec::new(), message: String::new(), message_colour: GREY, rounds: 0, cashed_at: None, next_beat: 0.6 }
     }
 
     /// A round in the air that has not cashed out.
@@ -807,11 +923,9 @@ impl Rocket {
             let m = (f64::from(win) / f64::from(*bet)).min(m);
             *cashed = Some(m);
             self.message = quip(&["Pulled out at {}", "Out safe at {}. Responsible.", "Cashed out at {}. Smart move."], &format!("{m:.2}x  +{}", money(f64::from(win))));
-            self.message_colour = GOLD;
+            self.message_colour = if win > *bet { GOLD } else { GREY };
+            self.cashed_at = Some(Instant::now());
             sound::play(Snd::CashOut, 0.75, 0.0);
-            if m >= 5.0 {
-                sound::play(Snd::WinBig, 0.6, 0.0);
-            }
         }
     }
 
@@ -861,6 +975,8 @@ impl Rocket {
                             let engine = sound::play_loop(Snd::RocketLoop, 0.0, 0.0);
                             sound::play(Snd::RocketLaunch, 0.75, 0.0);
                             self.rung = 1;
+                            self.cashed_at = None;
+                            self.next_beat = 0.6;
                             self.phase = Phase::Flying { started: Instant::now(), crash, bet, cashed: None, engine, ticket };
                             self.rounds += 1;
                             self.message.clear();
@@ -891,6 +1007,12 @@ impl Rocket {
             let m = multiplier(t);
             let gain = if on_screen { 0.35 * (t / 0.8).min(1.0) } else { 0.0 };
             sound::tune(*engine, gain, (1.0 + (m.ln() as f32) * 0.22).min(1.9));
+            // A heartbeat while your money is up there, quicker the higher it gets.
+            if on_screen && self.at_stake() && t >= self.next_beat {
+                let k = ((m.ln() / 10f64.ln()) as f32).clamp(0.0, 1.0);
+                sound::play_at(Snd::Heartbeat, 0.35 + 0.3 * k, 0.0, 1.0 + 0.25 * k);
+                self.next_beat = t + 0.95 - 0.6 * k;
+            }
             let rung = m.floor() as u32;
             if rung > self.rung {
                 self.rung = rung;
@@ -932,8 +1054,12 @@ impl Rocket {
         for &h in &self.history {
             let s = format!("{h:.2}x");
             let w = slots::est(&s, 17.0, true) + 20.0;
+            // Pills by how high it went: red under 2x, green, gold from 10x.
+            let c = if h >= 10.0 { GOLD } else if h >= 2.0 { GREEN } else { RED };
             d.rect(hx, 156.0, w, 32.0, PANEL);
-            d.bold(hx + 10.0, 162.0, s, 17.0, if h >= 2.0 { GREEN } else { RED });
+            d.rect(hx, 156.0, w, 32.0, slots::fade(c, 0.16));
+            d.rect(hx, 185.0, w, 3.0, slots::fade(c, 0.8));
+            d.bold(hx + 10.0, 162.0, s, 17.0, c);
             hx += w + 8.0;
         }
         // The graph.
@@ -960,7 +1086,13 @@ impl Rocket {
             let x = gx + 4.0 + ((sx * gw - drift * depth).rem_euclid(gw - 8.0));
             let y = gy + 4.0 + ((sy * gh + drift * depth * 0.6).rem_euclid(gh - 8.0));
             let sz = 1.5 + depth * 1.5;
-            d.rect(x, y, sz, sz, slots::fade(WHITE, 0.25 + depth * 0.35));
+            // Faster, and the stars stretch into streaks.
+            let speed = match &self.phase {
+                Phase::Flying { started, .. } => (started.elapsed().as_secs_f32() * 0.6).min(14.0),
+                _ => 0.0,
+            };
+            let len = sz + speed * depth * 3.0;
+            d.rect(x, y, len.min(gx + gw - x - 2.0).max(sz), sz, slots::fade(WHITE, 0.25 + depth * 0.35));
         }
         let (t, m, crashed, cashed) = match &self.phase {
             Phase::Ready => (0.0, 1.0, false, None),
@@ -1017,10 +1149,24 @@ impl Rocket {
                 d.centred(mid, gy + 150.0, "Ready?", 60.0, WHITE);
                 d.centred(mid, gy + 225.0, "Press A to get it up", 22.0, GREY);
             }
-            Phase::Flying { .. } => d.centred(mid, gy + 140.0, &format!("{m:.2}x"), 72.0, if cashed.is_some() { GOLD } else { WHITE }),
-            Phase::Crashed { at, .. } => {
+            Phase::Flying { .. } => {
+                // The number grows and heats up as it climbs: white, green from 2x, gold from 5x, pink from 10x.
+                let heat = if cashed.is_some() { GOLD } else if m >= 10.0 { [255, 110, 200, 255] } else if m >= 5.0 { GOLD } else if m >= 2.0 { GREEN } else { WHITE };
+                let size = (72.0 + (m.ln() as f32) * 14.0).min(104.0) * (1.0 + 0.03 * pulse);
+                d.centred(mid, gy + 150.0 - size * 0.15, &format!("{m:.2}x"), size, heat);
+            }
+            Phase::Crashed { at, cashed: lost, .. } => {
+                if lost.is_none() {
+                    // You were still in: the graph goes dark and the number is crossed out.
+                    let e = (at.elapsed().as_secs_f32() / 0.4).min(1.0);
+                    d.rect(gx, gy, gw, gh, [6, 8, 16, (120.0 * e) as u8]);
+                }
                 d.centred(mid, gy + 120.0, "BOOM", 30.0, RED);
                 d.centred(mid, gy + 160.0, &format!("{m:.2}x"), 72.0, RED);
+                if lost.is_none() {
+                    let tw = slots::est(&format!("{m:.2}x"), 72.0, true);
+                    d.rect(mid - tw / 2.0 - 8.0, gy + 160.0 + 44.0, tw + 16.0, 5.0, slots::fade(RED, 0.9));
+                }
                 // The lockout as a bar filling up, then the way on.
                 let f = (at.elapsed().as_secs_f32() / RELAUNCH_AFTER).min(1.0);
                 if f < 1.0 {
@@ -1030,6 +1176,26 @@ impl Rocket {
                     d.centred(mid, gy + 252.0, "Press A to go again, hot shot", 20.0, GREY);
                 }
             }
+        }
+        // A profitable cash-out's stamp, top of the graph: pops in, then stays for the round.
+        if let (Some(cm), Some(at)) = (cashed, self.cashed_at)
+            && cm > 1.0
+            && !matches!(self.phase, Phase::Ready)
+        {
+            let e = at.elapsed().as_secs_f32();
+            let k = 1.0 + 0.35 * (1.0 - e / 0.2).max(0.0);
+            let bet = match &self.phase {
+                Phase::Flying { bet, .. } | Phase::Crashed { bet, .. } => *bet,
+                Phase::Ready => 0,
+            };
+            let line = format!("{cm:.2}x  +{}", money((f64::from(bet) * cm).floor()));
+            let (sw, sh) = (300.0 * k, 74.0 * k);
+            let (sx, sy) = (mid - sw / 2.0, gy + 18.0);
+            d.rect(sx, sy, sw, sh, [10, 40, 26, 235]);
+            d.rect(sx, sy, sw, 3.0, GREEN);
+            d.rect(sx, sy + sh - 3.0, sw, 3.0, GREEN);
+            d.centred(mid, sy + 8.0 * k, "CASHED OUT", 20.0 * k, GREEN);
+            d.centred(mid, sy + 34.0 * k, &line, 26.0 * k, WHITE);
         }
         // Meters.
         let my = gy + gh + 22.0;
@@ -1082,6 +1248,18 @@ impl Rocket {
         } else {
             Phase::Flying { started, crash, bet: 100, cashed: None, engine: 0, ticket: Ticket { id: 0, bet: 100, max_win: 20_000 } }
         };
+    }
+
+    /// For previews: cashed out at `cm` while still flying at `t` seconds.
+    #[cfg(test)]
+    pub(super) fn preview_cashed(&mut self, t: f32, cm: f64) {
+        self.preview(t, 50.0, false);
+        if let Phase::Flying { cashed, .. } = &mut self.phase {
+            *cashed = Some(cm);
+        }
+        self.cashed_at = Some(Instant::now() - std::time::Duration::from_secs_f32(0.5));
+        self.message = format!("Pulled out at {cm:.2}x  +$225");
+        self.message_colour = GOLD;
     }
 }
 

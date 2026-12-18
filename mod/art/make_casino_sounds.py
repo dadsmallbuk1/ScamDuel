@@ -364,6 +364,91 @@ def chip():
     return norm(trim(y), 0.45)
 
 
+# ---------------------------------------------------------------- the win/loss effects (scamduel_fx)
+
+def fx_nice():
+    """A Nice Win: a quick rising three-note jingle and a sparkle."""
+    y = np.zeros(int(1.4 * RATE))
+    for i, n in enumerate([79, 84, 88]):
+        place(y, bell(note(n), 0.8, 0.28, 1.1) * (0.8 + 0.1 * i), i * 0.075)
+    for k in range(6):
+        place(y, bell(note(rng.integers(98, 106)), 0.2, 0.04, 1.3) * 0.12, 0.25 + k * 0.05)
+    return norm(trim(reverb(y, 0.9, 0.22)), 0.7)
+
+
+def fx_big():
+    """BIG WIN: a brass-like stab, a climbing run and a held major chord."""
+    y = np.zeros(int(3.2 * RATE))
+    t = t_of(0.5)
+    stab = sum((np.sign(np.sin(2 * np.pi * note(n) * t)) * 0.25 + np.sin(2 * np.pi * note(n) * t)) for n in [60, 64, 67, 72])
+    place(y, lowpass(stab * decay(t, 0.18) * env(len(t), 0.01, 0.05), 3500) * 0.35, 0.0)
+    for i, n in enumerate([72, 74, 76, 79, 81, 84, 86, 88, 91]):
+        place(y, bell(note(n), 0.7, 0.22, 1.1) * 0.7, 0.12 + i * 0.06)
+    t = t_of(2.0)
+    chord = sum(np.sin(2 * np.pi * note(n) * t) + 0.35 * np.sin(4 * np.pi * note(n) * t) for n in [72, 76, 79, 84, 88])
+    chord *= decay(t, 0.8) * (1 + 0.1 * np.sin(2 * np.pi * 6 * t)) * env(len(t), 0.02, 0.4) * 0.16
+    place(y, chord, 0.7)
+    for _ in range(30):
+        place(y, bell(note(rng.integers(96, 110)), 0.2, 0.04, 1.3) * rng.uniform(0.06, 0.16), rng.uniform(0.7, 2.6))
+    return norm(trim(reverb(y, 1.3, 0.28)), 0.85)
+
+
+def fx_mega():
+    """MEGA WIN: a drum hit, a key change up through two fanfares, a long shimmering chord."""
+    y = np.zeros(int(5.0 * RATE))
+    t = t_of(0.6)
+    boom = np.sin(2 * np.pi * (55 + 60 * decay(t, 0.05)) * t) * decay(t, 0.25)
+    place(y, boom * 0.9, 0.0)
+    for k, base in enumerate([72, 77, 79]):
+        for i, n in enumerate([0, 4, 7, 12]):
+            place(y, bell(note(base + n), 0.7, 0.22, 1.1) * 0.65, 0.1 + k * 0.42 + i * 0.07)
+    t = t_of(3.2)
+    chord = sum(np.sin(2 * np.pi * note(n) * t) + 0.35 * np.sin(4 * np.pi * note(n) * t) for n in [79, 83, 86, 91, 95])
+    chord *= decay(t, 1.3) * (1 + 0.12 * np.sin(2 * np.pi * 6 * t)) * env(len(t), 0.02, 0.6) * 0.15
+    place(y, chord, 1.35)
+    for _ in range(70):
+        place(y, bell(note(rng.integers(96, 112)), 0.2, 0.04, 1.3) * rng.uniform(0.05, 0.15), rng.uniform(1.2, 4.3))
+    return norm(trim(reverb(y, 1.5, 0.3)), 0.9)
+
+
+def fx_tick():
+    """One tick of a win counting up (played faster and faster, higher and higher)."""
+    t = t_of(0.05)
+    y = np.sin(2 * np.pi * 2600 * t) * decay(t, 0.006) + highpass(rng.standard_normal(len(t)), 4000) * decay(t, 0.002) * 0.4
+    return norm(trim(y * env(len(y), 0.0005, 0.008)), 0.35)
+
+
+def fx_thud():
+    """A loss: a muted, dull low thud (nothing to remember)."""
+    t = t_of(0.3)
+    y = np.sin(2 * np.pi * (90 + 40 * decay(t, 0.03)) * t) * decay(t, 0.07)
+    y += lowpass(rng.standard_normal(len(t)), 400) * decay(t, 0.02) * 0.3
+    return norm(trim(lowpass(y * env(len(y), 0.002, 0.05), 900)), 0.4)
+
+
+def drumroll():
+    """The last reel's suspense: a snare roll that loops seamlessly."""
+    sec = 0.6
+    t = t_of(sec + 0.03)
+    y = np.zeros(len(t))
+    hits = int(sec * 28)
+    for k in range(hits):
+        h = t_of(0.04)
+        s = lowpass(highpass(rng.standard_normal(len(h)), 900), 7000) * decay(h, 0.012) * (0.7 + 0.3 * (k % 2))
+        s += np.sin(2 * np.pi * 190 * h) * decay(h, 0.015) * 0.4
+        place(y, s, k / 28)
+    return norm(seamless(y), 0.45)
+
+
+def heartbeat():
+    """One heartbeat (lub-dub) for the rocket's climb; played faster as it climbs."""
+    y = np.zeros(int(0.45 * RATE))
+    for at, f, g in ((0.0, 55, 1.0), (0.16, 48, 0.7)):
+        t = t_of(0.18)
+        place(y, np.sin(2 * np.pi * (f + 25 * decay(t, 0.02)) * t) * decay(t, 0.05) * g, at)
+    return norm(trim(lowpass(y, 300)), 0.6)
+
+
 SOUNDS = [
     ("power_on", power_on), ("power_off", power_off), ("spin_start", spin_start), ("reel_loop", reel_loop),
     ("reel_stop", reel_stop), ("win_small", win_small), ("win_big", win_big), ("coin", coin),
@@ -373,6 +458,8 @@ SOUNDS = [
     ("rocket_launch", rocket_launch), ("rocket_loop", rocket_loop), ("rocket_boom", rocket_boom),
     ("cash_out", cash_out), ("milestone", milestone), ("gem", gem), ("tile", tile),
     ("wheel_loop", wheel_loop), ("ball_hop", ball_hop), ("chip", chip),
+    ("fx_nice", fx_nice), ("fx_big", fx_big), ("fx_mega", fx_mega), ("fx_tick", fx_tick), ("fx_thud", fx_thud),
+    ("drumroll", drumroll), ("heartbeat", heartbeat),
 ]
 
 

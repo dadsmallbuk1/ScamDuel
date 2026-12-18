@@ -318,6 +318,13 @@ impl Mines {
                 }
             }
         }
+        // A mine: the board flashes red.
+        if let Phase::Over { won: false, at } = self.phase {
+            let e = at.elapsed().as_secs_f32();
+            if e < 0.4 {
+                d.rect(x0 - 12.0, y0 - 12.0, 5.0 * tw + 4.0 * gap + 24.0, 5.0 * (th + gap) + 14.0, [255, 40, 60, (110.0 * (1.0 - e / 0.4)) as u8]);
+            }
+        }
         // Meters: the bet, and what cashing out pays now (or the next gem's, before the first).
         let my = y0 + 5.0 * (th + gap) + 12.0;
         let hw = (W as f32 - 60.0 - 12.0) / 2.0;
@@ -336,6 +343,18 @@ impl Mines {
                 ("FIRST GEM", format!("{m:.2}x"), WHITE)
             }
         };
+        // The cash-out glows, brighter and quicker the more it's worth: the "do I stop?" itch.
+        if self.phase == Phase::Playing && g > 0 {
+            let m = payout(self.count(), g);
+            let k = ((m.ln() / 10f64.ln()) as f32).clamp(0.15, 1.0);
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f32();
+            let p = 0.5 + 0.5 * (secs * (3.0 + 6.0 * k)).sin();
+            let (gx, gw) = (30.0 + hw + 12.0, hw);
+            for j in 0..5 {
+                let o = 2.0 + j as f32 * 3.0;
+                d.rect(gx - o, my - o, gw + 2.0 * o, 76.0 + 2.0 * o, slots::fade(duel::GREEN, k * (0.25 + 0.2 * p) * (1.0 - j as f32 / 5.0)));
+            }
+        }
         duel::meter(&mut d, 30.0 + hw + 12.0, my, hw, label, &value, colour);
         if self.phase == Phase::Playing {
             let next = payout(self.count(), g + 1);

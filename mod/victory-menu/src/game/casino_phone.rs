@@ -237,25 +237,36 @@ pub(super) struct Draw {
     pub(super) a: f32,
 }
 
+/// A text size as the painter gets it: an animated (fractional) size is snapped to 4-pixel
+/// steps, so the painter meets a few sizes again and again rather than a new one every frame.
+fn text_size(size: f32) -> f32 {
+    if (size - size.round()).abs() < 0.01 { size.round() } else { (size / 4.0).round().max(1.0) * 4.0 }
+}
+
 impl Draw {
     pub(super) fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: [u8; 4]) {
         self.cmds.push(Cmd::Rect { x, y, w, h, colour: slots::fade(c, self.a) });
     }
     pub(super) fn text(&mut self, x: f32, y: f32, s: impl Into<String>, size: f32, c: [u8; 4]) {
-        self.cmds.push(Cmd::Text { x, y, text: s.into(), size, colour: slots::fade(c, self.a) });
+        self.cmds.push(Cmd::Text { x, y, text: s.into(), size: text_size(size), colour: slots::fade(c, self.a) });
     }
     pub(super) fn bold(&mut self, x: f32, y: f32, s: impl Into<String>, size: f32, c: [u8; 4]) {
-        self.cmds.push(Cmd::Bold { x, y, text: s.into(), size, colour: slots::fade(c, self.a) });
+        self.cmds.push(Cmd::Bold { x, y, text: s.into(), size: text_size(size), colour: slots::fade(c, self.a) });
     }
     pub(super) fn image(&mut self, x: f32, y: f32, w: f32, h: f32, sprite: u16, alpha: f32, clip: [f32; 4]) {
         let a = (alpha * self.a * 255.0).clamp(0.0, 255.0) as u8;
+        // Sizes to whole 2-pixel steps, about the same centre: the painter keeps each size it
+        // has resized a picture to, and the effects' coins and glows change size every frame.
+        let (sw, sh) = ((w / 2.0).round().max(1.0) * 2.0, (h / 2.0).round().max(1.0) * 2.0);
+        let (x, y, w, h) = (x + (w - sw) / 2.0, y + (h - sh) / 2.0, sw, sh);
         self.cmds.push(Cmd::Image { x, y, w, h, sprite, alpha: a, clip });
     }
     /// Text centred on `cx`.
     pub(super) fn centred(&mut self, cx: f32, y: f32, s: &str, size: f32, c: [u8; 4]) {
         // Smaller when it would not fit across the screen (a long line of patter).
         let w0 = slots::est(s, size, true);
-        let size = if w0 > W as f32 - 40.0 { size * (W as f32 - 40.0) / w0 } else { size };
+        // (Shrunk to a whole size, so it still fits; otherwise the size the painter will get.)
+        let size = if w0 > W as f32 - 40.0 { (size * (W as f32 - 40.0) / w0).floor() } else { text_size(size) };
         let w = slots::est(s, size, true);
         self.bold(cx - w / 2.0, y, s, size, c);
     }
@@ -295,6 +306,8 @@ struct View<'a> {
     pad: bool,
     /// The app opening: 0..1.
     open: f32,
+    /// The last reel teasing a win (the first two match and it hasn't landed): its glow, 0..1.
+    tease: f32,
 }
 
 const WX: f32 = 36.0;
@@ -325,6 +338,13 @@ fn app_cmds(v: &View) -> Vec<Cmd> {
     let sym_w = SYM_H * KX;
     for (i, reel) in v.reels.iter().enumerate() {
         let rx = WX + i as f32 * (rw + gap);
+        // The teasing reel glows gold round its edge.
+        if i == 2 && v.tease > 0.0 {
+            for k in 0..5 {
+                let o = 3.0 + k as f32 * 3.0;
+                d.rect(rx - o, WY - o, rw + 2.0 * o, WH + 2.0 * o, slots::fade(GOLD, v.tease * 0.35 * (1.0 - k as f32 / 5.0)));
+            }
+        }
         d.rect(rx, WY, rw, WH, [250, 246, 236, 255]);
         let clip = [rx, WY, rx + rw, WY + WH];
         let pos = v.t.map_or(reel.pos, |t| reel.at(t));
@@ -343,7 +363,10 @@ fn app_cmds(v: &View) -> Vec<Cmd> {
                     d.image(x, y + g * CELL_H * blur, sym_w, SYM_H, sym.sprite(), 0.25 * blur, clip);
                 }
             }
-            if v.win_line && k as f32 == pos {
+            // The winning symbols glow and bounce.
+            let won = v.win_line && k as f32 == pos;
+            let y = if won { y - 8.0 * v.pulse } else { y };
+            if won {
                 let p = 0.55 + 0.45 * v.pulse;
                 d.image(x - 30.0 * KX, y - 30.0, sym_w + 60.0 * KX, SYM_H + 60.0, slots::SP_GLOW, p, clip);
             }
@@ -430,6 +453,8 @@ struct Spin {
     win: u32,
     bet: u32,
     ticket: duel::Ticket,
+    /// The first two reels match: the last one slows down with a drum roll.
+    tease: bool,
 }
 
 /// Which ScamDuel screen the app shows.
@@ -469,6 +494,7 @@ fn run() {
     let mut last_win: (u32, Instant) = (0, Instant::now());
     let mut win_line = false;
     let mut reel_ids = [0u32; 3];
+    let mut drum: Option<u32> = None;
     let mut landed = [true; 3];
     let mut coins = 10u32;
     let mut at = At::Home;
@@ -536,7 +562,8 @@ fn run() {
             pad_device = false;
         }
         let (p_up, p_down, p_left, p_right) = (pressed(X_UP, VK_UP), pressed(X_DOWN, VK_DOWN), pressed(X_LEFT, VK_LEFT), pressed(X_RIGHT, VK_RIGHT));
-        let p_a = pressed(X_A, VK_RETURN);
+        // A over a BIG or MEGA WIN skips it, and the game doesn't see the press.
+        let p_a = pressed(X_A, VK_RETURN) && !(up && matches!(at, At::App(_)) && super::scamduel_fx::skip());
         let p_b = pressed(X_B, VK_BACK);
         let p_lb = pressed(X_LB, 0);
         let p_rb = pressed(X_RB, 0);
@@ -676,11 +703,14 @@ fn run() {
                                 Ok(ticket) => {
                                     let result = [rng.sym(), rng.sym(), rng.sym()];
                                     let win = slots::multiplier(result) * bet;
+                                    // Two alike on the first reels: the last one takes its time (the suspense is the point).
+                                    let tease = result[0] == result[1];
                                     for (i, r) in reels.iter_mut().enumerate() {
-                                        r.plan(result[i], 1.0 + 0.38 * i as f32, 26.0);
+                                        let extra = if tease && i == 2 { 1.6 } else { 0.0 };
+                                        r.plan(result[i], 1.0 + 0.38 * i as f32 + extra, 26.0);
                                     }
                                     spins += 1;
-                                    spin = Some(Spin { started: Instant::now(), result, win, bet, ticket });
+                                    spin = Some(Spin { started: Instant::now(), result, win, bet, ticket, tease });
                                     sound::play(Snd::SpinStart, 0.8, 0.0);
                                     for (i, pan) in [-0.4f32, 0.0, 0.4].into_iter().enumerate() {
                                         reel_ids[i] = sound::play_loop(Snd::ReelLoop, 0.45, pan);
@@ -717,6 +747,14 @@ fn run() {
                     landed[i] = true;
                     sound::stop(reel_ids[i]);
                     sound::play(Snd::ReelStop, 0.85, [-0.4, 0.0, 0.4][i]);
+                    if i == 1 && s.tease && up && matches!(at, At::App(_)) {
+                        drum = Some(sound::play_loop(Snd::DrumRoll, 0.5, 0.35));
+                    }
+                    if i == 2
+                        && let Some(id) = drum.take()
+                    {
+                        sound::stop(id);
+                    }
                 }
             }
         }
@@ -742,8 +780,13 @@ fn run() {
                 message_colour = GOLD;
                 win_line = true;
                 last_win = (s.win, Instant::now());
-                sound::play(if s.win >= s.bet * 10 { Snd::WinBig } else { Snd::WinSmall }, 0.8, 0.0);
-                coins = 0;
+                // Wins of 2x and up get ScamDuel's own show (`scamduel_fx`); a smaller one keeps the machine's chime.
+                if s.win < s.bet * 2 {
+                    sound::play(Snd::WinSmall, 0.8, 0.0);
+                    coins = 0;
+                } else {
+                    coins = 10;
+                }
             } else {
                 slots::log(&format!("phone lose on {names}"));
                 message = duel::quip(&["Nothing. Pull harder.", "Dry spin. Happens to everyone.", "Nope. Again, sweetheart?", "Not even a tingle."], "");
@@ -785,6 +828,10 @@ fn run() {
                     pulse: 0.5 + 0.5 * (started.elapsed().as_secs_f32() * 6.0).sin(),
                     pad: pad_device,
                     open: 1.0 - (1.0 - open).powi(3),
+                    tease: match &spin {
+                        Some(s) if s.tease && landed[1] && !landed[2] => 0.6 + 0.4 * (started.elapsed().as_secs_f32() * 12.0).sin(),
+                        _ => 0.0,
+                    },
                 };
                 // The balance counts toward the cash; a new screen fades in.
                 shown_cash = match (shown_cash, cash) {
@@ -802,6 +849,10 @@ fn run() {
                     Screen::Plinko => plinko.cmds(cash, pad_device, open),
                     Screen::Rocket => rocket.cmds(cash, pad_device, open, (pulse * 3.0).fract()),
                 };
+                // The win and loss effects over the game (`scamduel_fx`).
+                let mut d = Draw { cmds, a: 1.0 };
+                super::scamduel_fx::draw(&mut d);
+                let cmds = d.cmds;
                 let px = canvas.paint(&cmds, false);
                 link.write_picture(px);
                 h.mode.store(MODE_APP, Ordering::Release);
@@ -943,6 +994,38 @@ mod tests {
         assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
     }
 
+    /// How long the phone takes to paint a climbing Rocket round under a MEGA WIN, a frame at a time.
+    #[test]
+    #[ignore]
+    fn paint_timing() {
+        slots::load_sprites();
+        let mut canvas = Canvas::new();
+        let mut r = Rocket::new();
+        super::super::scamduel_fx::stage(100, 17_000, 0.0);
+        let mut worst = 0.0f32;
+        let mut late = Vec::new();
+        let n = 120;
+        for f in 0..n {
+            r.preview(2.0 + f as f32 * 0.15, 50.0, false);
+            let mut d = Draw { cmds: r.cmds(Some(12_345), true, 1.0, (f as f32 * 0.37).fract()), a: 1.0 };
+            super::super::scamduel_fx::draw(&mut d);
+            let t = Instant::now();
+            canvas.paint(&d.cmds, false);
+            let ms = t.elapsed().as_secs_f32() * 1000.0;
+            worst = worst.max(ms);
+            if f >= 10 {
+                late.push(ms);
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        late.sort_by(f32::total_cmp);
+        println!(
+            "paint after the first 10 frames: {:.1} ms on average, {:.1} ms at the 95th percentile, worst {worst:.1} ms overall",
+            late.iter().sum::<f32>() / late.len() as f32,
+            late[late.len() * 95 / 100]
+        );
+    }
+
     /// The phone pictures as PNGs, to look at (CASINO_PREVIEW_DIR).
     #[test]
     #[ignore]
@@ -974,6 +1057,7 @@ mod tests {
                 pulse: 1.0,
                 pad: true,
                 open: 1.0,
+                tease: 0.0,
             };
             let px = canvas.paint(&app_cmds(&v), false).to_vec();
             std::fs::write(format!("{dir}/{name}.png"), crate::png::encode(W as u32, H as u32, 4, W * 4, &px)).unwrap();
@@ -982,7 +1066,23 @@ mod tests {
             let px = canvas.paint(&cmds, false).to_vec();
             std::fs::write(format!("{dir}/{name}.png"), crate::png::encode(W as u32, H as u32, 4, W * 4, &px)).unwrap();
         };
+        duel::preview_today();
         save(&mut canvas, "scamduel_lobby", duel::lobby_cmds(1, Some(12_345), true, 1.0, 1.0));
+        // The win and loss effects over Plinko (`scamduel_fx`): each tier part-way in.
+        for (name, bet, paid, t) in [
+            ("fx_loss", 100, 60, 0.12),
+            ("fx_small", 100, 150, 0.3),
+            ("fx_nice", 100, 400, 0.35),
+            ("fx_big", 100, 2_400, 0.9),
+            ("fx_mega", 100, 17_000, 1.6),
+        ] {
+            let mut p = Plinko::new();
+            p.preview();
+            super::super::scamduel_fx::stage(bet, paid, t);
+            let mut d = Draw { cmds: p.cmds(Some(12_345), true, 1.0), a: 1.0 };
+            super::super::scamduel_fx::draw(&mut d);
+            save(&mut canvas, name, d.cmds);
+        }
         let mut m = Mines::new();
         m.preview(5, false);
         save(&mut canvas, "scamduel_mines", m.cmds(Some(12_345), true, 1.0));
@@ -1003,6 +1103,10 @@ mod tests {
         save(&mut canvas, "scamduel_rocket_flying", r.cmds(Some(12_345), true, 1.0, 0.8));
         r.preview(0.0, 3.42, true);
         save(&mut canvas, "scamduel_rocket_crashed", r.cmds(Some(12_345), true, 1.0, 0.8));
+        r.preview(21.0, 50.0, false);
+        save(&mut canvas, "scamduel_rocket_high", r.cmds(Some(12_345), true, 1.0, 0.8));
+        r.preview_cashed(9.0, 2.25);
+        save(&mut canvas, "scamduel_rocket_cashed", r.cmds(Some(12_345), true, 1.0, 0.8));
         for (name, f) in [("phone_home_icon", false), ("phone_home_focus", true)] {
             let px = canvas.paint(&home_cmds(10, f), true).to_vec();
             std::fs::write(format!("{dir}/{name}.png"), crate::png::encode(W as u32, H as u32, 4, W * 4, &px)).unwrap();

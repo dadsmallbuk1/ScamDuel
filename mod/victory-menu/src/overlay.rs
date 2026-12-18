@@ -27,7 +27,9 @@ pub const DEFAULT_SIZE: f32 = 20.0;
 const MIN_SIZE: f32 = 6.0;
 const MAX_SIZE: f32 = 200.0;
 /// Sizes kept as glyph atlases at once.
-const ATLASES: usize = 12;
+// (ScamDuel's phone app uses a couple of dozen text sizes a frame, its effects more: room for them,
+// so the atlases aren't thrown away and rebuilt within one picture.)
+const ATLASES: usize = 40;
 
 /// One thing to draw. Colours are straight RGBA.
 #[derive(Clone, Debug, PartialEq)]
@@ -318,7 +320,7 @@ impl Painter {
                     if iw > 4096 || ih > 4096 {
                         continue;
                     }
-                    if self.resized.len() > 96 {
+                    if self.resized.len() > 512 {
                         self.resized.clear();
                     }
                     let s = &SPRITES.get().expect("checked")[*sprite as usize];

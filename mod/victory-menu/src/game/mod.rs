@@ -16,6 +16,7 @@ mod casino_world;
 mod casino_sound;
 mod casino_phone;
 mod scamduel;
+mod scamduel_fx;
 mod scamduel_mines;
 mod scamduel_roulette;
 mod mem;

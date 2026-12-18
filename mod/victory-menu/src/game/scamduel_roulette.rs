@@ -335,15 +335,20 @@ impl Roulette {
         if on_screen {
             sound::play(Snd::BallHop, 0.6, 0.0);
         }
-        if win > 0 {
+        if win > 0 && win <= s.total {
+            // Something back, but not a profit: no fanfare.
+            self.message = format!("{n} {colour}  +{}  Still down, babe", money(f64::from(win)));
+            self.message_colour = GREY;
+        } else if win > 0 {
             self.message = if win < full {
                 format!("{n} {colour}  +{}  Max win, hun", money(f64::from(win)))
             } else {
                 super::scamduel::quip(&["{}  Score!", "{}  Lady Luck likes you", "{}  Get you, high roller"], &format!("{n} {colour}  +{}", money(f64::from(win))))
             };
             self.message_colour = GOLD;
-            if on_screen {
-                sound::play(if win >= s.total * 10 { Snd::WinBig } else { Snd::WinSmall }, 0.7, 0.0);
+            // 2x and up: ScamDuel's own show (`scamduel_fx`) plays the jingle.
+            if on_screen && win < s.total * 2 {
+                sound::play(Snd::WinSmall, 0.7, 0.0);
             }
         } else {
             self.message = super::scamduel::quip(&["{}  House says thanks", "{}  Not your night, babe", "{}  Rejected"], &format!("{n} {colour}"));
@@ -387,6 +392,25 @@ impl Roulette {
         };
         let ball = 16.0;
         d.image(mid - ball / 2.0 * KX, sy - 2.0 - ball - bounce, ball * KX, ball, slots::SP_PEG, 1.0, [0.0; 4]);
+        // The number that came up pops out of the strip for a moment.
+        if let Some((n, at, _)) = self.landed
+            && self.spin.is_none()
+        {
+            let e = at.elapsed().as_secs_f32();
+            if e < 1.6 {
+                let k = 1.0 + 0.5 * (1.0 - e / 0.25).max(0.0);
+                let a = ((1.6 - e) / 0.3).min(1.0);
+                let (bw, bh) = (pw * 1.35 * k, sh * 1.25 * k);
+                let gs = 150.0 * k;
+                d.image(mid - gs / 2.0 * KX, sy + sh / 2.0 - gs / 2.0, gs * KX, gs, slots::SP_GLOW, 0.8 * a, [0.0; 4]);
+                d.rect(mid - bw / 2.0 - 3.0, sy + sh / 2.0 - bh / 2.0 - 3.0, bw + 6.0, bh + 6.0, slots::fade(GOLD, a));
+                d.rect(mid - bw / 2.0, sy + sh / 2.0 - bh / 2.0, bw, bh, slots::fade(pocket_colour(n), a));
+                let s = format!("{n}");
+                let size = 34.0 * k;
+                let tw = slots::est(&s, size, true);
+                d.bold(mid - tw / 2.0, sy + sh / 2.0 - size * 0.62, s, size, slots::fade(WHITE, a));
+            }
+        }
         // Recent numbers.
         let mut hx = 34.0;
         for &n in &self.history {
@@ -424,13 +448,33 @@ impl Roulette {
                 d.bold(x + (w - tw) / 2.0, y + (h - size * 1.25) / 2.0, label, size, if won { GOLD } else { WHITE });
             }
         }
-        // Chips on their bets.
+        // Chips on their bets. Just after a spin, the winners glow and a copy flies off to the
+        // balance; the losers go dim for a moment (they stay down for the next spin).
+        let since = self.landed.filter(|_| self.spin.is_none()).map(|(n, at, _)| (n, at.elapsed().as_secs_f32()));
         for &(kind, v) in &self.bets {
             let (x, y, w, _) = rect_of(kind);
             // On the cell's top-right corner, clear of its label.
             let cs = 28.0;
             let (cx, cy) = (x + w - cs * KX * 0.75, y - cs * 0.3);
-            d.image(cx, cy, cs * KX, cs, slots::SP_CHIP, 1.0, [0.0; 4]);
+            let mut alpha = 1.0;
+            if let Some((n, e)) = since
+                && e < 1.4
+            {
+                if kind.pays(n) > 0 {
+                    let gs = 60.0;
+                    d.image(cx + cs * KX / 2.0 - gs / 2.0 * KX, cy + cs / 2.0 - gs / 2.0, gs * KX, gs, slots::SP_GLOW, 1.0 - e / 1.4, [0.0; 4]);
+                    let f = ((e - 0.25) / 0.7).clamp(0.0, 1.0);
+                    if f > 0.0 && f < 1.0 {
+                        let ease = f * f * (3.0 - 2.0 * f);
+                        let (fx, fy) = (cx + (440.0 - cx) * ease, cy + (40.0 - cy) * ease - 80.0 * (1.0 - (2.0 * f - 1.0).powi(2)));
+                        let s2 = cs * (1.0 - 0.4 * f);
+                        d.image(fx, fy, s2 * KX, s2, slots::SP_CHIP, 1.0 - f * 0.5, [0.0; 4]);
+                    }
+                } else {
+                    alpha = 0.3 + 0.7 * ((e - 0.9) / 0.5).clamp(0.0, 1.0);
+                }
+            }
+            d.image(cx, cy, cs * KX, cs, slots::SP_CHIP, alpha, [0.0; 4]);
             let s = short(v);
             let size = if s.len() > 3 { 10.0 } else { 12.0 };
             let tw = slots::est(&s, size, true);
@@ -455,7 +499,8 @@ impl Roulette {
             duel::max_tag(&mut d, 30.0 + third + 12.0, my, third, self.total(), cash, held, true);
         }
         let (wl, wc) = match self.landed {
-            Some((_, _, w)) if w > 0 => (money(f64::from(w)), GOLD),
+            Some((_, _, w)) if w > self.total() => (money(f64::from(w)), GOLD),
+            Some((_, _, w)) if w > 0 => (money(f64::from(w)), WHITE),
             _ => ("-".into(), WHITE),
         };
         duel::meter(&mut d, 30.0 + 2.0 * (third + 12.0), my, third, "WIN", &wl, wc);

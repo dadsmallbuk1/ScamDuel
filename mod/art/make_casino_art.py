@@ -599,6 +599,31 @@ def glow(n=256, colour=(255, 210, 80)):
     return Image.fromarray(arr, "RGBA")
 
 
+def coin(n=96):
+    """A gold coin face-on with a dollar sign (the win bursts spin it by squashing it)."""
+    img = canvas(n, n)
+    s = n * SS
+    glossy_disc(img, (s * 0.04, s * 0.04, s * 0.96, s * 0.96), (255, 236, 140, 255), (214, 150, 20, 255), (170, 110, 10, 255))
+    d = ImageDraw.Draw(img)
+    d.ellipse((s * 0.2, s * 0.2, s * 0.8, s * 0.8), outline=(190, 125, 15, 255), width=int(s * 0.03))
+    f = font("arialbd.ttf", int(s * 0.5))
+    d.text((s * 0.5, s * 0.52), "$", font=f, fill=(165, 105, 10, 255), anchor="mm")
+    return finish(img, n, n)
+
+
+def sparkle(n=64):
+    """A four-pointed glint with a soft glow."""
+    y, x = np.mgrid[0:n, 0:n].astype(np.float32)
+    dx, dy = np.abs(x - n / 2) / (n / 2), np.abs(y - n / 2) / (n / 2)
+    star = np.clip(1 - (np.sqrt(dx) + np.sqrt(dy)), 0, 1) ** 0.8
+    halo = np.clip(1 - np.sqrt(dx ** 2 + dy ** 2), 0, 1) ** 3 * 0.5
+    a = (np.clip(star + halo, 0, 1) * 255).astype(np.uint8)
+    arr = np.zeros((n, n, 4), np.uint8)
+    arr[..., 0], arr[..., 1], arr[..., 2] = 255, 245, 200
+    arr[..., 3] = a
+    return Image.fromarray(arr, "RGBA")
+
+
 def write(name, img):
     img = img.convert("RGBA")
     w, h = img.size
@@ -624,6 +649,7 @@ def main():
         ("logo", logo()), ("peg", peg()), ("ball", ball()), ("rocket", rocket()), ("rocket_burn1", rocket_burn(length=1.0)), ("rocket_burn2", rocket_burn(length=0.75)),
         ("boom", boom()), ("plinko_icon", plinko_icon()),
         ("gem", gem()), ("mine", mine()), ("mines_icon", mines_icon()), ("roulette_icon", roulette_icon()), ("chip", chip()),
+        ("coin", coin()), ("sparkle", sparkle()),
     ]
     imgs = [write(n, i) for n, i in sprites]
     # Contact sheet on a dark background.
