@@ -1,7 +1,7 @@
 # ScamDuel
 
 **An online casino on your character's phone.** ScamDuel adds a casino app to the in-game phone of the title that
-[LarpCity](https://github.com/larpcity/larp), [VIctory Bogdy](https://git.gtahub.st/ByBogdy/victory-bogdy) and
+[LarpCity](https://github.com/larpcity/larp), VIctory Bogdy and
 [VODKA](https://github.com/skuza-oss/vodka) run. It has five games: Slots, Plinko, Rocket, Mines and Roulette. You bet
 your character's real in-game cash, and every win is paid into the game's own wallet. It's in the game's
 sense of humour, and every game has fair, published odds.
@@ -81,7 +81,7 @@ See [`larpcity-patch/README.md`](larpcity-patch/README.md) for what the patch ch
 **1b. The patched VIctory Bogdy runtime** (if you play on VIctory Bogdy)
 
 ```powershell
-git clone https://git.gtahub.st/ByBogdy/victory-bogdy
+git clone <VIctory Bogdy's official repository> victory-bogdy
 cd victory-bogdy
 git checkout v2.5.0
 git apply path\to\ScamDuel\bogdy-patch\scamduel-phone-hook-bogdy.patch
@@ -149,7 +149,7 @@ ScamDuel is built on the work of these projects. Their licences require these cr
 - **CptnMath — CptnTrainer**, https://github.com/CptnMathh/CptnTrainer (AGPL-3.0 with attribution terms).
   ScamDuel is a fork of CptnTrainer. Its trainer framework, overlay, input, script-thread hook (`scriptthread.rs`)
   and the wallet methods behind the real-cash bets (`wallet.rs`) come from it.
-- **VIctory Bogdy** by ByBogdy, https://git.gtahub.st/ByBogdy/victory-bogdy (GPL-3.0). The second runtime ScamDuel
+- **VIctory Bogdy** by ByBogdy (GPL-3.0). The second runtime ScamDuel
   supports; `bogdy-patch/` is a port of the phone hook to it.
 - **VODKA** by skuza-oss, https://github.com/skuza-oss/vodka (GPL-3.0-or-later). `vodka-patch/` is a port of the
   phone hook to it.
