@@ -1,0 +1,1194 @@
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index 27b5768..893a673 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -24,6 +24,7 @@ mod run;
+ mod shader;
+ mod startup_report;
+ mod subrender;
++mod testdll;
+ mod translate;
+ mod ziplogs;
+ 
+@@ -302,6 +303,7 @@ fn main() -> Result<()> {
+                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                 mods::load_all(host);
+             }
++            testdll::start();
+             run::run(
+                 &exe,
+                 unimplemented,
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 6023185..ad9f7ba 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -110,7 +110,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+ pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
+ pub(crate) const LAYOUT_COMMON: u32 = 0;
+ const LAYOUT_GENERIC_READ: u32 = 1;
+-const LAYOUT_RENDER_TARGET: u32 = 2;
++pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
+ pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
+ const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+ const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 81ec394..c6f9338 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -2877,6 +2877,15 @@ impl State {
+         if crate::host::host().is_none() {
+             return;
+         }
++        // The phone's screen is done when the title binds other targets
++        // (`crate::phone_app`, ScamDuel, not upstream).
++        if let Some(phone) = crate::phone_app::phone_target(&self.targets) {
++            let again = handles.len() == 1
++                && crate::descriptor::rtv_record(handles[0]).is_some_and(|r| r.resource as usize == phone);
++            if !again && crate::phone_app::inject(list, phone) {
++                self.set_again(list);
++            }
++        }
+         self.target_handles.clear();
+         self.target_handles.extend_from_slice(handles);
+         self.depth_handle = depth;
+@@ -3080,6 +3089,16 @@ impl State {
+     /// its own (NGX, `crate::dlss`): as for a new list ([`Self::replay`]),
+     /// the next draw or dispatch sets the heaps, root signatures and
+     /// pipeline, and the fixed-function state the title set is set again.
++    /// The list closes: the phone's screen, if still bound, is done
++    /// (`crate::phone_app`).
++    pub(crate) fn phone_at_close(&mut self, list: &HostList) {
++        if let Some(phone) = crate::phone_app::phone_target(&self.targets)
++            && crate::phone_app::inject(list, phone)
++        {
++            self.set_again(list);
++        }
++    }
++
+     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+         self.set_again(list);
+     }
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 0e61a22..0dd06e4 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -77,6 +77,15 @@ pub mod descriptor;
+ pub mod device;
+ mod draw;
+ mod perf_flags;
++mod phone_app;
++/// The pad buttons a mod's phone app holds back from the title (`phone_app`, ScamDuel).
++pub fn phone_app_hold() -> u32 {
++    phone_app::hold()
++}
++/// The pad buttons a mod's phone app presses for the title (a test's presses).
++pub fn phone_app_press() -> u32 {
++    phone_app::press()
++}
+ pub use perf_flags::opt_fence_wait;
+ pub mod dxgi;
+ pub mod fence;
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 58a0009..d3abe07 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -977,6 +977,7 @@ extern "system" fn list_type(this: This) -> u32 {
+ }
+ extern "system" fn close(this: This) -> HRESULT {
+     let _zone = larp_tracy::zone!("list: close");
++    with_state_raw(this, false, |list, s| s.phone_at_close(list));
+     if let Some(host) = host_list(this) {
+         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+         host.close();
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 6e48dec..498b6f1 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -1058,8 +1058,19 @@ impl Hub {
+                     pad.buttons &= !held_by_trainer;
+                 }
+             }
++            // A mod's phone app (ScamDuel, `larp_gpu::phone_app_hold`) holds the buttons it uses
++            // while it is open: on the pads, and the keys of the keyboard's stand-in pad that press them.
++            let held_by_phone = larp_gpu::phone_app_hold();
++            if held_by_phone != 0 {
++                for pad in pads.iter_mut().flatten() {
++                    pad.buttons &= !held_by_phone;
++                }
++            }
+             let typed = Instant::now();
+-            let keys = source.keys();
++            let mut keys = source.keys();
++            if held_by_phone != 0 {
++                keys.retain(|k| !FALLBACK_BUTTONS.iter().any(|(vk, bit)| *vk == k.virtual_key && held_by_phone & bit != 0));
++            }
+             stats::poll_host(wait, typed.elapsed());
+             (pads, keys)
+         };
+@@ -1133,7 +1144,10 @@ impl State {
+             // must not all become one turn of the camera on hand-off.
+             mouse::discard_motion();
+         }
+-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
++        let mut typed = if mapped { fallback(&keys) } else { PadState::default() };
++        // A test's presses through a mod's phone app (ScamDuel), on every pad and the stand-in,
++        // less what the app holds (as a real pad's presses are).
++        typed.buttons |= larp_gpu::phone_app_press() & !larp_gpu::phone_app_hold();
+         let capture = mapped && mouse::mouse_captured();
+         let fallback = (!any_pad).then(PadState::default);
+         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
+diff --git a/crates/larp-gpu/src/phone_app.rs b/crates/larp-gpu/src/phone_app.rs
+new file mode 100644
+index 0000000..35fd226
+--- /dev/null
++++ b/crates/larp-gpu/src/phone_app.rs
+@@ -0,0 +1,1009 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! A mod's app on the game's phone (the ScamDuel phone hook, not upstream).
++//!
++//! The game draws its phone's screen into a render target of its own,
++//! 512x1024 RGBA8 (sRGB), and the 3D phone in the player's hand shows that
++//! picture. When the title is done drawing it (it binds other targets, or
++//! closes the list), [`inject`] can, as a mod asks through shared memory:
++//!
++//! * mode 1, watch: find which of the home screen's icons the game's white
++//!   selection ring is on, and whether the home screen is showing at all;
++//! * mode 2, icon: also blend the mod's picture over the home screen (only
++//!   while the home screen shows), with the game's own ring erased from a
++//!   cell the mod names (the mod draws its own ring around its icon);
++//! * mode 3, app: replace the whole screen with the mod's picture (and still
++//!   watch the game's own screen under it, as in mode 1).
++//!
++//! and, at any mode, copy the finished screen out for the mod (a test's
++//! screenshot of the phone).
++//!
++//! The mod (a DLL in this process: the ScamDuel casino mod)
++//! makes the shared memory `Local\PA_PHONE_APP_1`; without it nothing here
++//! runs beyond a look for it once a second. Layout: [`Header`] in the first
++//! 4096 bytes, then the mod's picture (512x1024 RGBA, straight alpha, sRGB),
++//! then the copied-out screen, as large.
++//!
++//! The phone target, the home-screen test and the ring finder are adapted
++//! from Pocket-iOS (github.com/FaZeBuns/Pocket-iOS-GTA6,
++//! src/larp-gpu/phone_overlay.rs, GPL-3.0-or-later), whose author found them.
++
++use std::cell::RefCell;
++use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::Mutex;
++
++use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
++use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
++use windows::Win32::Graphics::Direct3D12::*;
++use windows::Win32::Graphics::Dxgi::Common::*;
++use windows::core::{PCSTR, s};
++
++use crate::host::{Host, HostList, transition};
++use crate::object::This;
++
++pub(crate) const W: u32 = 512;
++pub(crate) const H: u32 = 1024;
++const PITCH: u32 = W * 4;
++const PICTURE: usize = (PITCH * H) as usize;
++const HEADER_BYTES: usize = 4096;
++const MAPPING_BYTES: usize = HEADER_BYTES + 2 * PICTURE;
++const UPLOAD_SLOTS: usize = 6;
++const READBACK_SLOTS: usize = 4;
++const DETECT_BYTES: u64 = 16;
++/// Injections to wait before reading a copied-out screen (the GPU is done by then).
++const DUMP_WAIT: u32 = 6;
++
++const MAGIC: u32 = u32::from_le_bytes(*b"PAPH");
++const VERSION: u32 = 1;
++
++/// The shared header. The mod writes the first block, the runtime the second.
++#[repr(C)]
++pub(crate) struct Header {
++    magic: AtomicU32,
++    version: AtomicU32,
++    // Mod -> runtime.
++    /// 0 off, 1 watch, 2 icon, 3 app.
++    mode: AtomicU32,
++    /// Bumped to odd before the mod writes its picture and to even after.
++    picture_gen: AtomicU32,
++    /// The cell (row * 4 + column) whose ring to erase in mode 2; 255: none.
++    hide_cell: AtomicU32,
++    /// Bumped by the mod to ask for a copy of the screen.
++    dump_ask: AtomicU32,
++    /// Pad buttons (`larp_hle` gameinput's bits) to keep from the title while
++    /// `heartbeat` keeps changing (it is held at most a second after it stops).
++    hold_buttons: AtomicU32,
++    heartbeat: AtomicU32,
++    /// Pad buttons to press for the title (a test's presses, without the
++    /// window in front), while the heartbeat runs.
++    press_buttons: AtomicU32,
++    mod_reserved: [AtomicU32; 7],
++    // Runtime -> mod.
++    /// Times the phone target was finished (bound and left), counted always.
++    seen: AtomicU32,
++    /// Times something was recorded into it or out of it.
++    injected: AtomicU32,
++    /// The ring's cell (0..13), 254 home screen without a ring, 255 no home screen.
++    ring_cell: AtomicU32,
++    ring_score: AtomicU32,
++    /// Set to `dump_ask` once the copy is in the mapping.
++    dump_done: AtomicU32,
++    /// The phone target's host format (DXGI).
++    format: AtomicU32,
++    /// Failures making the GPU objects (they are not tried again).
++    errors: AtomicU32,
++    /// Cells (bit = row * 4 + column) that hold an app icon, while on the home screen.
++    icons: AtomicU32,
++    runtime_reserved: [AtomicU32; 8],
++}
++
++struct Mapping(usize);
++
++static MAPPING: AtomicUsize = AtomicUsize::new(0);
++static LAST_LOOK_MS: AtomicU64 = AtomicU64::new(0);
++
++/// The mod's mapping, once it made it (looked for at most once a second).
++fn shared() -> Option<&'static Header> {
++    let at = MAPPING.load(Ordering::Acquire);
++    if at != 0 {
++        // SAFETY: a view of the whole mapping, never unmapped.
++        return Some(unsafe { &*(at as *const Header) });
++    }
++    let now = now_ms();
++    if now.saturating_sub(LAST_LOOK_MS.load(Ordering::Relaxed)) < 1000 {
++        return None;
++    }
++    LAST_LOOK_MS.store(now, Ordering::Relaxed);
++    let at = open_mapping()?;
++    // SAFETY: as above.
++    let header = unsafe { &*(at.0 as *const Header) };
++    if header.magic.load(Ordering::Acquire) != MAGIC || header.version.load(Ordering::Acquire) != VERSION {
++        return None;
++    }
++    MAPPING.store(at.0, Ordering::Release);
++    tracing::info!("phone app: a mod's phone mapping is open");
++    Some(header)
++}
++
++fn open_mapping() -> Option<Mapping> {
++    use windows_sys::Win32::System::Memory::{FILE_MAP_ALL_ACCESS, MapViewOfFile, OpenFileMappingW};
++    let name: Vec<u16> = "Local\\PA_PHONE_APP_1".encode_utf16().chain(Some(0)).collect();
++    // SAFETY: plain calls with a NUL-terminated name; the handle stays open for the view's life.
++    unsafe {
++        let h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.as_ptr());
++        if h.is_null() {
++            return None;
++        }
++        let view = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, MAPPING_BYTES);
++        if view.Value.is_null() {
++            return None;
++        }
++        Some(Mapping(view.Value as usize))
++    }
++}
++
++fn now_ms() -> u64 {
++    use std::time::{SystemTime, UNIX_EPOCH};
++    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
++}
++
++fn picture_ptr(header: &Header) -> *const u8 {
++    // SAFETY: inside the mapping.
++    unsafe { std::ptr::from_ref(header).cast::<u8>().add(HEADER_BYTES) }
++}
++
++fn dump_ptr(header: &Header) -> *mut u8 {
++    // SAFETY: inside the mapping.
++    unsafe { std::ptr::from_ref(header).cast::<u8>().cast_mut().add(HEADER_BYTES + PICTURE) }
++}
++
++static BEAT: Mutex<(u32, u64)> = Mutex::new((0, 0));
++
++/// The pad buttons the mod holds back from the title now (none without the
++/// mod, or a second after its heartbeat stopped: a mod that died frees them).
++pub fn hold() -> u32 {
++    let Some(header) = shared() else { return 0 };
++    alive(header, header.hold_buttons.load(Ordering::Acquire))
++}
++
++/// The pad buttons the mod presses for the title now (a test's presses).
++pub fn press() -> u32 {
++    let Some(header) = shared() else { return 0 };
++    alive(header, header.press_buttons.load(Ordering::Acquire))
++}
++
++/// `buttons` while the mod's heartbeat runs, else none.
++fn alive(header: &Header, buttons: u32) -> u32 {
++    if buttons == 0 {
++        return 0;
++    }
++    let beat = header.heartbeat.load(Ordering::Acquire);
++    let now = now_ms();
++    let mut last = BEAT.lock().unwrap_or_else(|e| e.into_inner());
++    if last.0 != beat || last.1 == 0 {
++        *last = (beat, now);
++    }
++    if now.saturating_sub(last.1) > 1000 { 0 } else { buttons }
++}
++
++// ------------------------------------------------------------ the target
++
++thread_local! {
++    /// Recently asked targets: (title texture, host texture) -> whether it is the phone's.
++    static KNOWN: RefCell<([(usize, usize, bool); 16], usize)> = const { RefCell::new(([(0, 0, false); 16], 0)) };
++}
++
++/// The phone's screen target, if `targets` (a draw's bound targets, title
++/// textures) is it alone. Nothing while no mod made the mapping.
++pub(crate) fn phone_target(targets: &[usize]) -> Option<usize> {
++    let [t] = targets else { return None };
++    shared()?;
++    let host_tex = crate::resource::host_resource(*t as This)?;
++    use windows::core::Interface;
++    let raw = host_tex.as_raw() as usize;
++    KNOWN.with(|k| {
++        let mut k = k.borrow_mut();
++        if let Some(&(_, _, is)) = k.0.iter().find(|e| e.0 == *t && e.1 == raw) {
++            return is.then_some(*t);
++        }
++        // SAFETY: a live host texture.
++        let d = unsafe { host_tex.GetDesc() };
++        let is = d.Width == u64::from(W)
++            && d.Height == H
++            && d.DepthOrArraySize == 1
++            && d.MipLevels == 1
++            && d.SampleDesc.Count == 1
++            && matches!(d.Format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_R8G8B8A8_TYPELESS | DXGI_FORMAT_R8G8B8A8_UNORM);
++        if is && let Some(h) = shared() {
++            h.format.store(d.Format.0 as u32, Ordering::Relaxed);
++        }
++        let i = k.1;
++        k.0[i] = (*t, raw, is);
++        k.1 = (i + 1) % 16;
++        is.then_some(*t)
++    })
++}
++
++// ------------------------------------------------------------ shaders
++
++const COMPOSITE_HLSL: &str = r#"
++cbuffer Params : register(b0) {
++    float hide;   // 1: erase the game's ring (the mod's icon has the selection)
++    float pad0;
++    float pad1;
++    float pad2;
++};
++Texture2D<float4> src_rt  : register(t0);
++Texture2D<float4> overlay : register(t1);
++ByteAddressBuffer found   : register(t2);   // the ring finder's answer, this frame
++SamplerState samp         : register(s0);
++
++static const float COL_X[4] = { 99.5, 203.7, 307.9, 412.1 };
++static const float ROW_Y[4] = { 373.0, 490.5, 608.0, 725.5 };
++
++struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
++
++V vs(uint id : SV_VertexID) {
++    V o;
++    float2 uv = float2((id << 1) & 2, id & 2);
++    o.uv = uv;
++    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
++    return o;
++}
++
++// The whole screen: the game's, with the mod's picture over it and the game's ring
++// erased when asked (on the home screen only; anything else stays the game's).
++float4 ps(V v) : SV_Target {
++    float4 src = src_rt.SampleLevel(samp, v.uv, 0);
++    uint4 f = found.Load4(0);
++    if (f.w == 0u) { return src; }
++    float4 ov = overlay.SampleLevel(samp, v.uv, 0);
++    if (ov.a > 0.002) { return float4(lerp(src.rgb, ov.rgb, ov.a), src.a); }
++    if (hide > 0.5 && f.x < 16u) {
++        // Ring pixels take the wallpaper's colour from just outside the ring, in the same direction.
++        float2 c = float2(COL_X[f.x % 4u], ROW_Y[f.x / 4u]);
++        float2 px = v.uv * float2(512.0, 1024.0);
++        float2 d = px - c;
++        float ell = length(d / float2(43.5, 48.8));
++        if (ell > 0.89 && ell < 1.17) {
++            // Any pixel lighter than the wallpaper just outside: the ring and its soft edge (a fixed
++            // brightness test left the edge's half-lit pixels as a faint dotted outline).
++            float2 dir = normalize(d + float2(1e-4, 0.0));
++            float2 bg_px = c + dir * float2(53.5, 60.0);
++            float3 bg = src_rt.SampleLevel(samp, bg_px / float2(512.0, 1024.0), 0).rgb;
++            float3 dd = src.rgb - bg;
++            if (dd.r + dd.g + dd.b > 0.05) { return float4(bg, src.a); }
++        }
++    }
++    return src;
++}
++"#;
++
++const DETECT_HLSL: &str = r#"
++Texture2D<float4> src_rt : register(t0);
++RWByteAddressBuffer out_buf : register(u0);
++SamplerState samp : register(s0);
++
++static const float COL_X[4] = { 99.5, 203.7, 307.9, 412.1 };
++static const float ROW_Y[4] = { 373.0, 490.5, 608.0, 725.5 };
++static const float TWO_PI = 6.28318530718;
++
++groupshared float gs_scores[16];
++groupshared uint gs_icons[16];
++
++float min3(float3 c) { return min(c.r, min(c.g, c.b)); }
++float3 at(float2 px) { return src_rt.SampleLevel(samp, px / float2(512.0, 1024.0), 0).rgb; }
++
++// One thread a cell of the home screen's 4 x 4 grid: how much of the game's white
++// selection ring (an ellipse 43.5 x 48.8 around the cell) is there, and whether
++// an app icon (a disc 37.5 x 42) is: its edge stands out from the wallpaper.
++[numthreads(16, 1, 1)]
++void cs(uint tid : SV_GroupIndex) {
++    float2 c = float2(COL_X[tid % 4u], ROW_Y[tid / 4u]);
++    float score = 0.0;
++    uint edges = 0u;
++    for (uint k = 0u; k < 24u; k++) {
++        float a = (float(k) + 0.5) * (TWO_PI / 24.0);
++        float2 dir = float2(cos(a), sin(a));
++        float w0 = min3(at(c + dir * float2(41.8, 46.8)));
++        float w1 = min3(at(c + dir * float2(43.5, 48.8)));
++        float w2 = min3(at(c + dir * float2(45.2, 50.8)));
++        float bg = min3(at(c + dir * float2(52.0, 58.2)));
++        float ring = max(w0, max(w1, w2));
++        if (ring > 0.36 && ring - bg > 0.08) { score += 1.0 + (ring - bg); }
++        float3 inside = at(c + dir * float2(30.0, 33.6));
++        float3 outside = at(c + dir * float2(50.6, 56.7));
++        float3 dd = abs(inside - outside);
++        if (dd.r + dd.g + dd.b > 0.10) { edges += 1u; }
++    }
++    gs_scores[tid] = score;
++    gs_icons[tid] = edges >= 12u ? 1u : 0u;
++    GroupMemoryBarrierWithGroupSync();
++    if (tid == 0) {
++        uint best = 0xFFFFFFFFu;
++        float best_v = 0.0;
++        float second = 0.0;
++        uint icons = 0u;
++        for (uint i = 0u; i < 16u; i++) {
++            float v = gs_scores[i];
++            if (v > best_v) { second = best_v; best_v = v; best = i; } else if (v > second) { second = v; }
++            icons |= gs_icons[i] << i;
++        }
++        // Home: one clear ring (most of it found, and well ahead of any other cell).
++        uint home = (best_v >= 14.0 && best_v > second * 2.0) ? 1u : 0u;
++        out_buf.Store4(0, uint4(home != 0u ? best : 0xFFFFFFFFu, asuint(best_v), icons, home));
++    }
++}
++"#;
++
++fn compile(source: &str, entry: PCSTR, target: PCSTR) -> Option<ID3DBlob> {
++    let mut code: Option<ID3DBlob> = None;
++    let mut errors: Option<ID3DBlob> = None;
++    // SAFETY: plain call; the source outlives it.
++    unsafe {
++        if D3DCompile(source.as_ptr().cast(), source.len(), s!("phone_app"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors))
++            .is_err()
++        {
++            if let Some(e) = errors {
++                let text = std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize());
++                tracing::warn!("phone app: shader: {}", String::from_utf8_lossy(text));
++            }
++            return None;
++        }
++    }
++    code
++}
++
++fn root_signature(host: &Host, params: &[D3D12_ROOT_PARAMETER1], visibility: D3D12_SHADER_VISIBILITY) -> Option<ID3D12RootSignature> {
++    let sampler = D3D12_STATIC_SAMPLER_DESC {
++        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
++        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        MaxAnisotropy: 1,
++        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
++        BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
++        MaxLOD: D3D12_FLOAT32_MAX,
++        ShaderVisibility: visibility,
++        ..Default::default()
++    };
++    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                NumParameters: params.len() as u32,
++                pParameters: params.as_ptr(),
++                NumStaticSamplers: 1,
++                pStaticSamplers: &sampler,
++                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
++            },
++        },
++    };
++    let mut blob: Option<ID3DBlob> = None;
++    let mut err: Option<ID3DBlob> = None;
++    // SAFETY: plain calls; the description's pointers outlive them.
++    unsafe {
++        D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut err)).ok()?;
++        let blob = blob?;
++        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
++        host.device.CreateRootSignature::<ID3D12RootSignature>(0, bytes).ok()
++    }
++}
++
++// ------------------------------------------------------------ GPU objects
++
++struct Gpu {
++    composite_root: ID3D12RootSignature,
++    composite: ID3D12PipelineState,
++    detect_root: ID3D12RootSignature,
++    detect: ID3D12PipelineState,
++    detect_out: ID3D12Resource,
++    detect_out_used: bool,
++    detect_back: ID3D12Resource,
++    detect_back_ptr: *const u32,
++    detect_turn: u64,
++    uploads: Vec<(ID3D12Resource, *mut u8)>,
++    upload_turn: usize,
++    /// The upload slot holding the mod's newest picture, and its generation.
++    upload_now: Option<usize>,
++    upload_gen: u32,
++    /// A snapshot of the game's screen (read by the shaders) and the mod's picture as a texture.
++    snapshot: ID3D12Resource,
++    snapshot_used: bool,
++    picture: ID3D12Resource,
++    picture_used: bool,
++    picture_gen: u32,
++    /// The composed screen (the composite draws here, never into the title's
++    /// texture: a render-target barrier on it fails from its usual layouts),
++    /// copied over the title's.
++    composed: ID3D12Resource,
++    composed_used: bool,
++    heap: ID3D12DescriptorHeap,
++    dump_back: ID3D12Resource,
++    dump_back_ptr: *const u8,
++    /// The asked copy in flight: (ask, injections left).
++    dump_pending: Option<(u32, u32)>,
++}
++
++// SAFETY: used under GPU's mutex only; the raw pointers are into mapped
++// buffers this owns.
++unsafe impl Send for Gpu {}
++
++fn buffer(host: &Host, kind: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
++    let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++        Width: bytes,
++        Height: 1,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: DXGI_FORMAT_UNKNOWN,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++        Flags: flags,
++        ..Default::default()
++    };
++    let mut out: Option<ID3D12Resource> = None;
++    // SAFETY: plain call.
++    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out).ok()? };
++    out
++}
++
++fn texture(host: &Host, flags: D3D12_RESOURCE_FLAGS) -> Option<ID3D12Resource> {
++    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++    let desc = D3D12_RESOURCE_DESC {
++        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++        Width: u64::from(W),
++        Height: H,
++        DepthOrArraySize: 1,
++        MipLevels: 1,
++        Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
++        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++        Flags: flags,
++        ..Default::default()
++    };
++    let mut out: Option<ID3D12Resource> = None;
++    // SAFETY: plain call.
++    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut out).ok()? };
++    out
++}
++
++impl Gpu {
++    fn new(host: &Host) -> Option<Gpu> {
++        // The composite: constants, and a table of the snapshot and the picture.
++        let srvs = D3D12_DESCRIPTOR_RANGE1 {
++            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
++            NumDescriptors: 2,
++            BaseShaderRegister: 0,
++            RegisterSpace: 0,
++            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
++            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
++        };
++        let params = [
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
++            },
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &srvs } },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
++            },
++            // The ring finder's answer (t2), a root view of its buffer.
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 2, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
++            },
++        ];
++        let composite_root = root_signature(host, &params, D3D12_SHADER_VISIBILITY_PIXEL)?;
++        let vs = compile(COMPOSITE_HLSL, s!("vs"), s!("vs_5_1"))?;
++        let ps = compile(COMPOSITE_HLSL, s!("ps"), s!("ps_5_1"))?;
++        let mut pso = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++            // SAFETY: a borrowed pointer for the call.
++            pRootSignature: unsafe { std::mem::transmute_copy(&composite_root) },
++            // SAFETY: the blobs outlive the call.
++            VS: unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: vs.GetBufferPointer(), BytecodeLength: vs.GetBufferSize() } },
++            // SAFETY: as above.
++            PS: unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: ps.GetBufferPointer(), BytecodeLength: ps.GetBufferSize() } },
++            SampleMask: u32::MAX,
++            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
++            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++            NumRenderTargets: 1,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        pso.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
++        pso.BlendState.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
++            BlendEnable: false.into(),
++            LogicOpEnable: false.into(),
++            SrcBlend: D3D12_BLEND_ONE,
++            DestBlend: D3D12_BLEND_ZERO,
++            BlendOp: D3D12_BLEND_OP_ADD,
++            SrcBlendAlpha: D3D12_BLEND_ONE,
++            DestBlendAlpha: D3D12_BLEND_ZERO,
++            BlendOpAlpha: D3D12_BLEND_OP_ADD,
++            LogicOp: D3D12_LOGIC_OP_NOOP,
++            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
++        };
++        // SAFETY: plain call.
++        let composite = unsafe { host.device.CreateGraphicsPipelineState::<ID3D12PipelineState>(&pso).ok()? };
++
++        // The ring finder: the snapshot, and a root unordered view of its 16-byte answer.
++        let srv = D3D12_DESCRIPTOR_RANGE1 { NumDescriptors: 1, ..srvs };
++        let params = [
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &srv } },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++            D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            },
++        ];
++        let detect_root = root_signature(host, &params, D3D12_SHADER_VISIBILITY_ALL)?;
++        let cs = compile(DETECT_HLSL, s!("cs"), s!("cs_5_1"))?;
++        let cpso = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++            // SAFETY: as above.
++            pRootSignature: unsafe { std::mem::transmute_copy(&detect_root) },
++            // SAFETY: as above.
++            CS: unsafe { D3D12_SHADER_BYTECODE { pShaderBytecode: cs.GetBufferPointer(), BytecodeLength: cs.GetBufferSize() } },
++            ..Default::default()
++        };
++        // SAFETY: plain call.
++        let detect = unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&cpso).ok()? };
++        let detect_out = buffer(host, D3D12_HEAP_TYPE_DEFAULT, DETECT_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)?;
++        let detect_back = buffer(host, D3D12_HEAP_TYPE_READBACK, DETECT_BYTES * READBACK_SLOTS as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let dump_back = buffer(host, D3D12_HEAP_TYPE_READBACK, PICTURE as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST)?;
++        let mut mapped = std::ptr::null_mut();
++        let mut dump_mapped = std::ptr::null_mut();
++        // SAFETY: readback buffers, mapped for their life.
++        unsafe {
++            detect_back.Map(0, None, Some(&mut mapped)).ok()?;
++            std::slice::from_raw_parts_mut(mapped.cast::<u32>(), (DETECT_BYTES as usize * READBACK_SLOTS) / 4).fill(u32::MAX);
++            dump_back.Map(0, None, Some(&mut dump_mapped)).ok()?;
++        }
++        let uploads = (0..UPLOAD_SLOTS).map(|_| host.upload_buffer(crate::hostmem::Pool::Upload, PICTURE as u64)).collect::<Option<Vec<_>>>()?;
++        let snapshot = texture(host, D3D12_RESOURCE_FLAG_NONE)?;
++        let picture = texture(host, D3D12_RESOURCE_FLAG_NONE)?;
++        let composed = texture(host, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?;
++        // SAFETY: plain calls.
++        let heap: ID3D12DescriptorHeap = unsafe {
++            host.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: 2,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .ok()?
++        };
++        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
++            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
++        };
++        // SAFETY: plain calls into our own heap.
++        unsafe {
++            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
++            let h0 = heap.GetCPUDescriptorHandleForHeapStart();
++            host.device.CreateShaderResourceView(Some(&snapshot), Some(&srv_desc), h0);
++            host.device.CreateShaderResourceView(Some(&picture), Some(&srv_desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h0.ptr + step });
++        }
++        Some(Gpu {
++            composite_root,
++            composite,
++            detect_root,
++            detect,
++            detect_out,
++            detect_out_used: false,
++            detect_back,
++            detect_back_ptr: mapped.cast::<u32>(),
++            detect_turn: 0,
++            uploads,
++            upload_turn: 0,
++            upload_now: None,
++            upload_gen: 0,
++            snapshot,
++            snapshot_used: false,
++            picture,
++            picture_used: false,
++            picture_gen: 0,
++            composed,
++            composed_used: false,
++            heap,
++            dump_back,
++            dump_back_ptr: dump_mapped.cast::<u8>(),
++            dump_pending: None,
++        })
++    }
++
++    /// The mod's newest whole picture into a fresh upload slot (a torn one is skipped).
++    fn take_picture(&mut self, header: &Header) {
++        let generation = header.picture_gen.load(Ordering::Acquire);
++        if generation & 1 == 1 || (self.upload_now.is_some() && generation == self.upload_gen) {
++            return;
++        }
++        let slot = (self.upload_turn + 1) % UPLOAD_SLOTS;
++        // SAFETY: the mapping's picture and our upload slot are each PICTURE bytes.
++        unsafe { std::ptr::copy_nonoverlapping(picture_ptr(header), self.uploads[slot].1, PICTURE) };
++        if header.picture_gen.load(Ordering::Acquire) != generation {
++            return;
++        }
++        self.upload_turn = slot;
++        self.upload_now = Some(slot);
++        self.upload_gen = generation;
++    }
++
++    fn footprint(resource: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
++        D3D12_TEXTURE_COPY_LOCATION {
++            // SAFETY: a borrowed pointer for the call it is passed to.
++            pResource: unsafe { std::mem::transmute_copy(resource) },
++            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                    Offset: 0,
++                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, Width: W, Height: H, Depth: 1, RowPitch: PITCH },
++                },
++            },
++        }
++    }
++
++    fn whole(resource: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
++        D3D12_TEXTURE_COPY_LOCATION {
++            // SAFETY: as above.
++            pResource: unsafe { std::mem::transmute_copy(resource) },
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++        }
++    }
++}
++
++static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
++/// The phone screen's layouts every mode records from without an invalid
++/// command (`tests::recording_into_a_phone_screen_closes`).
++const SAFE_LAYOUTS: [u32; 15] = [0, 1, 2, 6, 7, 8, 18, 19, 20, 21, 22, 23, u32::MAX, 3, 4];
++static FAILED: AtomicU32 = AtomicU32::new(0);
++
++/// After the title finished drawing the phone's screen target `t` in
++/// `list`: does what the mod asks (see the module). Answers whether it
++/// recorded state of its own (pipeline, root signature, heaps, targets,
++/// viewports): the caller then sets the title's again.
++pub(crate) fn inject(list: &HostList, t: usize) -> bool {
++    let Some(header) = shared() else { return false };
++    header.seen.fetch_add(1, Ordering::Relaxed);
++    let mode = header.mode.load(Ordering::Acquire);
++    let ask = header.dump_ask.load(Ordering::Acquire);
++    let mut guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
++    let dump_wanted = ask != header.dump_done.load(Ordering::Acquire) && guard.as_ref().is_none_or(|g| g.dump_pending.is_none());
++    let dump_waiting = guard.as_ref().is_some_and(|g| g.dump_pending.is_some());
++    if mode == 0 && !dump_wanted && !dump_waiting {
++        return false;
++    }
++    if FAILED.load(Ordering::Relaxed) != 0 {
++        return false;
++    }
++    let Some(host) = crate::host::host() else { return false };
++    let Some(copy) = crate::resource::host_copy(t as This) else { return false };
++    if guard.is_none() {
++        *guard = Gpu::new(host);
++        if guard.is_none() {
++            FAILED.store(1, Ordering::Relaxed);
++            header.errors.fetch_add(1, Ordering::Relaxed);
++            tracing::warn!("phone app: the GPU objects could not be made");
++            return false;
++        }
++        tracing::info!("phone app: GPU objects made");
++    }
++    let Some(gpu) = guard.as_mut() else { return false };
++    header.injected.fetch_add(1, Ordering::Relaxed);
++    let layout = list.layout_now(&copy).unwrap_or(crate::barriers::LAYOUT_RENDER_TARGET);
++    static TOLD: std::sync::Once = std::sync::Once::new();
++    TOLD.call_once(|| tracing::info!(layout, mode, "phone app: first recording into the phone's screen"));
++    if !SAFE_LAYOUTS.contains(&layout) {
++        // A layout the test below did not record from (video layouts, the console's displayed one): left alone.
++        header.errors.fetch_add(1, Ordering::Relaxed);
++        return false;
++    }
++    let touched = record(gpu, host, &list.list, &copy.texture, layout, header, mode, dump_wanted.then_some(ask));
++    list.hold(Box::new(copy.clone()));
++    touched
++}
++
++/// Records into `cmd` what the mod asks of the phone's screen `texture`, in
++/// `layout` now and after (see [`inject`]); `dump`: a copy asked for.
++#[allow(clippy::too_many_arguments)]
++fn record(
++    gpu: &mut Gpu,
++    host: &Host,
++    cmd: &ID3D12GraphicsCommandList,
++    texture: &ID3D12Resource,
++    layout: u32,
++    header: &Header,
++    mode: u32,
++    dump: Option<u32>,
++) -> bool {
++    let mut touched = false;
++
++    // A copy asked earlier: read it once the GPU is surely done with it.
++    if let Some((asked, left)) = gpu.dump_pending {
++        if left == 0 {
++            // SAFETY: the readback buffer and the mapping's dump area are each PICTURE bytes.
++            unsafe { std::ptr::copy_nonoverlapping(gpu.dump_back_ptr, dump_ptr(header), PICTURE) };
++            header.dump_done.store(asked, Ordering::Release);
++            gpu.dump_pending = None;
++        } else {
++            gpu.dump_pending = Some((asked, left - 1));
++        }
++    }
++
++    if (1..=3).contains(&mode) {
++        // A snapshot of the game's screen, for the ring finder and the composite.
++        let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
++        crate::barriers::record_textures(cmd, std::slice::from_ref(&to));
++        let readable = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        let before = if gpu.snapshot_used { readable } else { D3D12_RESOURCE_STATE_COMMON };
++        gpu.snapshot_used = true;
++        // SAFETY: an open list; our own textures and the held title texture.
++        unsafe {
++            cmd.ResourceBarrier(&[transition(&gpu.snapshot, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
++            cmd.CopyResource(&gpu.snapshot, texture);
++            cmd.ResourceBarrier(&[transition(&gpu.snapshot, D3D12_RESOURCE_STATE_COPY_DEST, readable)]);
++        }
++        crate::barriers::record_textures(cmd, std::slice::from_ref(&back));
++
++        // The ring finder; its answer of a few frames ago goes to the mod.
++        let slot = (gpu.detect_turn as usize) % READBACK_SLOTS;
++        let read_state = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        let before = if gpu.detect_out_used { read_state } else { D3D12_RESOURCE_STATE_COMMON };
++        gpu.detect_out_used = true;
++        // SAFETY: an open list; our own objects.
++        unsafe {
++            cmd.ResourceBarrier(&[transition(&gpu.detect_out, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
++            cmd.SetDescriptorHeaps(&[Some(gpu.heap.clone())]);
++            cmd.SetComputeRootSignature(&gpu.detect_root);
++            cmd.SetPipelineState(&gpu.detect);
++            cmd.SetComputeRootDescriptorTable(0, gpu.heap.GetGPUDescriptorHandleForHeapStart());
++            cmd.SetComputeRootUnorderedAccessView(1, gpu.detect_out.GetGPUVirtualAddress());
++            cmd.Dispatch(1, 1, 1);
++            cmd.ResourceBarrier(&[transition(&gpu.detect_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read_state)]);
++            cmd.CopyBufferRegion(&gpu.detect_back, slot as u64 * DETECT_BYTES, &gpu.detect_out, 0, DETECT_BYTES);
++        }
++        touched = true;
++        if gpu.detect_turn >= READBACK_SLOTS as u64 - 1 {
++            let read = ((slot + 1) % READBACK_SLOTS) * 4;
++            // SAFETY: inside the mapped readback buffer.
++            let (cell, score, icons, home) = unsafe {
++                (
++                    std::ptr::read_volatile(gpu.detect_back_ptr.add(read)),
++                    std::ptr::read_volatile(gpu.detect_back_ptr.add(read + 1)),
++                    std::ptr::read_volatile(gpu.detect_back_ptr.add(read + 2)),
++                    std::ptr::read_volatile(gpu.detect_back_ptr.add(read + 3)),
++                )
++            };
++            let answer = match (home, cell) {
++                (0, _) => 255,
++                (_, c) if c < 16 => c,
++                _ => 254,
++            };
++            header.ring_score.store(score, Ordering::Relaxed);
++            header.icons.store(if home != 0 { icons } else { 0 }, Ordering::Relaxed);
++            header.ring_cell.store(answer, Ordering::Release);
++        }
++        gpu.detect_turn += 1;
++
++        if mode == 2 {
++            // The mod's icon over the home screen.
++            gpu.take_picture(header);
++            if let Some(slot) = gpu.upload_now
++                && gpu.picture_gen != gpu.upload_gen | 0x8000_0000
++            {
++                let before = if gpu.picture_used { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COMMON };
++                gpu.picture_used = true;
++                // SAFETY: an open list; our own objects.
++                unsafe {
++                    cmd.ResourceBarrier(&[transition(&gpu.picture, before, D3D12_RESOURCE_STATE_COPY_DEST)]);
++                    cmd.CopyTextureRegion(&Gpu::whole(&gpu.picture), 0, 0, 0, &Gpu::footprint(&gpu.uploads[slot].0), None);
++                    cmd.ResourceBarrier(&[transition(&gpu.picture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
++                }
++                gpu.picture_gen = gpu.upload_gen | 0x8000_0000;
++            }
++            if gpu.picture_used {
++                let hide = header.hide_cell.load(Ordering::Acquire) != 255;
++                let params = [if hide { 1.0f32 } else { 0.0 }, 0.0, 0.0, 0.0];
++                let before = if gpu.composed_used { D3D12_RESOURCE_STATE_COPY_SOURCE } else { D3D12_RESOURCE_STATE_COMMON };
++                gpu.composed_used = true;
++                let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
++                    Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
++                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
++                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 } },
++                };
++                let rtv = host.rtv(0, Some(&gpu.composed), Some(&rtv_desc));
++                // SAFETY: an open list; our own objects.
++                unsafe {
++                    cmd.ResourceBarrier(&[transition(&gpu.composed, before, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
++                    cmd.OMSetRenderTargets(1, Some(&rtv), false, None);
++                    cmd.SetDescriptorHeaps(&[Some(gpu.heap.clone())]);
++                    cmd.SetGraphicsRootSignature(&gpu.composite_root);
++                    cmd.SetPipelineState(&gpu.composite);
++                    cmd.SetGraphicsRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
++                    cmd.SetGraphicsRootDescriptorTable(1, gpu.heap.GetGPUDescriptorHandleForHeapStart());
++                    cmd.SetGraphicsRootShaderResourceView(2, gpu.detect_out.GetGPUVirtualAddress());
++                    cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                    cmd.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: W as f32, Height: H as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
++                    cmd.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: W as i32, bottom: H as i32 }]);
++                    cmd.DrawInstanced(3, 1, 0, 0);
++                    cmd.ResourceBarrier(&[transition(&gpu.composed, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
++                }
++                // Over the title's screen (the same as it, off the home screen).
++                {
++                    let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_DEST);
++                    crate::barriers::record_textures(cmd, std::slice::from_ref(&to));
++                    // SAFETY: an open list; our texture and the held title texture, the same size and format family.
++                    unsafe { cmd.CopyResource(texture, &gpu.composed) };
++                    crate::barriers::record_textures(cmd, std::slice::from_ref(&back));
++                }
++            }
++        }
++    }
++
++    if mode == 3 {
++        // The app: the mod's picture over the whole screen.
++        gpu.take_picture(header);
++        if let Some(slot) = gpu.upload_now {
++            let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_DEST);
++            crate::barriers::record_textures(cmd, std::slice::from_ref(&to));
++            // SAFETY: an open list; both locations name live resources held below.
++            unsafe { cmd.CopyTextureRegion(&Gpu::whole(texture), 0, 0, 0, &Gpu::footprint(&gpu.uploads[slot].0), None) };
++            crate::barriers::record_textures(cmd, std::slice::from_ref(&back));
++        }
++    }
++
++    // A copy of the finished screen, when asked.
++    if let Some(ask) = dump {
++        let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
++        crate::barriers::record_textures(cmd, std::slice::from_ref(&to));
++        // SAFETY: an open list; our readback buffer and the held title texture.
++        unsafe { cmd.CopyTextureRegion(&Gpu::footprint(&gpu.dump_back), 0, 0, 0, &Gpu::whole(texture), None) };
++        crate::barriers::record_textures(cmd, std::slice::from_ref(&back));
++        gpu.dump_pending = Some((ask, DUMP_WAIT));
++    }
++    touched
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_header_fits_its_page() {
++        assert!(std::mem::size_of::<Header>() <= HEADER_BYTES);
++        assert_eq!(std::mem::size_of::<Header>(), 4 * 32);
++    }
++
++    /// Each mode recorded into a stand-in phone screen: the list closes (with
++    /// `LARP_D3D12_DEBUG=1`, the debug layer names a bad command).
++    #[test]
++    fn recording_into_a_phone_screen_closes() {
++        let Some(host) = crate::host::host() else {
++            eprintln!("no host GPU");
++            return;
++        };
++        let mut gpu = Gpu::new(host).expect("the GPU objects");
++        let mut memory = vec![0u64; MAPPING_BYTES / 8];
++        // SAFETY: the buffer is as large as the mapping and outlives the header's use.
++        let header = unsafe { &*(memory.as_mut_ptr() as *const Header) };
++        header.picture_gen.store(2, Ordering::Relaxed);
++        header.hide_cell.store(13, Ordering::Relaxed);
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(W),
++            Height: H,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++            ..Default::default()
++        };
++        let mut screen: Option<ID3D12Resource> = None;
++        // SAFETY: plain call.
++        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut screen) }
++            .expect("a phone screen");
++        let screen = screen.unwrap();
++        let mut bad = Vec::new();
++        for layout in SAFE_LAYOUTS {
++            for mode in [1, 2, 3, 2] {
++                for dump in [None, Some(1)] {
++                    let list = host.new_list().expect("a list");
++                    record(&mut gpu, host, &list.list, &screen, layout, header, mode, dump);
++                    // SAFETY: an open list of ours.
++                    let closed = unsafe { list.list.Close() };
++                    if closed.is_err() {
++                        bad.push(format!("layout {layout} mode {mode} dump {dump:?}: {closed:?}; {:?}", host.log_messages()));
++                    }
++                }
++            }
++        }
++        assert!(bad.is_empty(), "{}", bad.join("\n"));
++    }
++
++    /// The ring finder and the composite on a real home screen the game drew
++    /// (`PHONE_SCREEN_RAW`: 512x1024 RGBA), with the mod's picture
++    /// (`PHONE_OVERLAY_RAW`); the finished screen goes to `PHONE_SCREEN_OUT`
++    /// and the finder's answer is printed. Skipped without the files.
++    #[test]
++    fn the_ring_finder_reads_a_real_home_screen() {
++        let (Ok(screen_raw), Ok(overlay_raw), Ok(out)) =
++            (std::env::var("PHONE_SCREEN_RAW"), std::env::var("PHONE_OVERLAY_RAW"), std::env::var("PHONE_SCREEN_OUT"))
++        else {
++            return;
++        };
++        let Some(host) = crate::host::host() else { return };
++        let screen_px = std::fs::read(screen_raw).unwrap();
++        let overlay_px = std::fs::read(overlay_raw).unwrap();
++        let mut gpu = Gpu::new(host).expect("the GPU objects");
++        let mut memory = vec![0u64; MAPPING_BYTES / 8];
++        // SAFETY: the buffer is as large as the mapping.
++        let header = unsafe { &*(memory.as_mut_ptr() as *const Header) };
++        // SAFETY: the picture area is PICTURE bytes.
++        unsafe { std::ptr::copy_nonoverlapping(overlay_px.as_ptr(), picture_ptr(header).cast_mut(), PICTURE) };
++        header.picture_gen.store(2, Ordering::Relaxed);
++        header.hide_cell.store(9, Ordering::Relaxed);
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(W),
++            Height: H,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_TYPELESS,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++            ..Default::default()
++        };
++        let mut screen: Option<ID3D12Resource> = None;
++        // SAFETY: plain call.
++        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut screen) }
++            .expect("a phone screen");
++        let screen = screen.unwrap();
++        let (upload, at) = host.upload_buffer(crate::hostmem::Pool::Upload, PICTURE as u64).expect("an upload buffer");
++        // SAFETY: the upload buffer is PICTURE bytes.
++        unsafe { std::ptr::copy_nonoverlapping(screen_px.as_ptr(), at, PICTURE) };
++        let list = host.new_list().expect("a list");
++        // SAFETY: an open list; our resources.
++        unsafe {
++            list.list.CopyTextureRegion(&Gpu::whole(&screen), 0, 0, 0, &Gpu::footprint(&upload), None);
++            list.list.ResourceBarrier(&[transition(&screen, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
++        }
++        record(&mut gpu, host, &list.list, &screen, crate::barriers::LAYOUT_RENDER_TARGET, header, 2, Some(1));
++        list.close();
++        host.execute(&[&list]);
++        // SAFETY: the first readback slot (this was the first turn), and the dump buffer.
++        let (cell, score, icons, home) = unsafe {
++            let p = gpu.detect_back_ptr;
++            (p.read_volatile(), f32::from_bits(p.add(1).read_volatile()), p.add(2).read_volatile(), p.add(3).read_volatile())
++        };
++        println!("ring cell {cell} score {score:.1} icons {icons:#06x} home {home}");
++        // SAFETY: the dump buffer is PICTURE bytes.
++        let done = unsafe { std::slice::from_raw_parts(gpu.dump_back_ptr, PICTURE) };
++        std::fs::write(out, done).unwrap();
++        assert_eq!(home, 1, "the home screen is found");
++    }
++
++    #[test]
++    fn the_shaders_compile() {
++        assert!(compile(COMPOSITE_HLSL, s!("vs"), s!("vs_5_1")).is_some());
++        assert!(compile(COMPOSITE_HLSL, s!("ps"), s!("ps_5_1")).is_some());
++        assert!(compile(DETECT_HLSL, s!("cs"), s!("cs_5_1")).is_some());
++    }
++}
+diff --git a/apps/larp/src/testdll.rs b/apps/larp/src/testdll.rs
+new file mode 100644
+index 0000000..27a0a8a
+--- /dev/null
++++ b/apps/larp/src/testdll.rs
+@@ -0,0 +1,34 @@
++//! DLL loader (ScamDuel, not upstream): `PA_TEST_DLL=<path of a DLL>` starts a thread that
++//! waits for `<path>.go` to appear (made once the world draws: by the ScamDuel test script, or
++//! by hand), deletes it and loads the DLL into this process once, without an injector.
++//! Not named LARP_* so launch.ps1's clean-up of LARP_* variables leaves it. Unset: nothing happens.
++
++use std::os::windows::ffi::OsStrExt as _;
++use std::path::PathBuf;
++use std::time::Duration;
++
++unsafe extern "system" {
++    fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
++}
++
++pub fn start() {
++    let Some(dll) = std::env::var_os("PA_TEST_DLL").map(PathBuf::from) else { return };
++    let go = PathBuf::from(format!("{}.go", dll.display()));
++    tracing::info!(dll = %dll.display(), "test DLL: loaded when {} appears", go.display());
++    let _ = std::thread::Builder::new().name("pa-test-dll".into()).spawn(move || loop {
++        std::thread::sleep(Duration::from_millis(500));
++        if !go.exists() {
++            continue;
++        }
++        let _ = std::fs::remove_file(&go);
++        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
++        // SAFETY: a NUL-terminated wide path; the DLL is the test's own (see the module comment).
++        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
++        if h.is_null() {
++            tracing::warn!(error = %std::io::Error::last_os_error(), "test DLL: not loaded");
++        } else {
++            tracing::info!("test DLL: loaded");
++        }
++        return;
++    });
++}
