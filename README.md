@@ -50,7 +50,27 @@ The game caps the cash you can carry at $20,000. ScamDuel works within that cap,
 
 ![A max-win cash-out and the daily limit](docs/screenshots/limits.png)
 
-## What you need
+## Install
+
+1. Download **ScamDuel-v1.0.0-win64.zip** from the [latest release](https://github.com/dadsmallbuk1/ScamDuel/releases/latest)
+   and unzip it.
+2. Close the game. Run **ScamDuel-Setup.exe**, drag your LarpCity 1.3.1, VIctory Bogdy 2.5.0 or VODKA 0.7.6 install
+   folder onto its window, press Enter and pick **1 (Install)**.
+3. Start the game as usual. ScamDuel is on the phone's home screen.
+
+To remove it, run ScamDuel-Setup.exe again and pick **2 (Uninstall)**.
+
+The installer only touches your install's `bin` folder: it keeps your runtime exe as `<name>.before-scamduel`, puts the
+same release with the ScamDuel phone hook in its place, and copies `ScamDuel.dll` into `bin\mods`, which the runtime
+loads by itself. Uninstalling puts your exe back and deletes the DLL. Every file is checked against its SHA-256 before
+it is copied. The installer's source is in [`installer/`](installer/), and every binary in the zip is built from the
+source in this repository and the runtimes' release tags (see [Building](#building)). VirusTotal results for each file
+are in [`docs/virustotal.md`](docs/virustotal.md).
+
+Windows SmartScreen may warn that the installer is from an unknown publisher: it isn't code-signed. Choose
+**More info → Run anyway**, or build it yourself.
+
+## What you need (to build it yourself)
 
 1. A runtime with the ScamDuel phone hook, which lets a mod draw its own app on the game's phone. Without it,
    ScamDuel has nowhere to show up. Pick the one you play on:
@@ -59,7 +79,7 @@ The game caps the cash you can carry at $20,000. ScamDuel works within that cap,
    - **VODKA v0.7.6** with the patch in [`vodka-patch/`](vodka-patch/).
 2. **The ScamDuel DLL**, built from [`mod/`](mod/).
 
-Nothing is shipped as a ready-made binary yet. You build both from source.
+The release zip has both ready-made (see [Install](#install)); this is how to build them yourself.
 
 ## Building
 
@@ -121,14 +141,18 @@ This builds `target\release\victory_trainer.dll`. The artwork and sounds are alr
 
 ## Loading the mod
 
-The patched runtime can load the DLL itself:
+Put `victory_trainer.dll` in your install's `bin\mods` folder (named anything ending in `.dll`, for example
+`ScamDuel.dll`): all three runtimes load every DLL there when they start, and ScamDuel waits for the game by itself.
+This is what the installer does.
+
+For testing, the patched runtime can also load the DLL later, once you're in the world:
 
 1. Before starting the game, set `PA_TEST_DLL` to the full path of `victory_trainer.dll`.
 2. Start the game and wait until you're in the world.
 3. Create an empty file with the same path plus `.go` (for example `victory_trainer.dll.go`). The runtime loads the
    DLL and deletes the file.
 
-This is how every test of ScamDuel was run. ScamDuel is built on CptnTrainer, so CptnTrainer's own DLL injector
+Most of the development tests used this; the release tests used the installer and `bin\mods`. ScamDuel is built on CptnTrainer, so CptnTrainer's own DLL injector
 should work too, but that hasn't been tested.
 
 Because ScamDuel is built on CptnTrainer, the DLL also includes CptnTrainer's trainer menu.
@@ -138,7 +162,8 @@ Because ScamDuel is built on CptnTrainer, the DLL also includes CptnTrainer's tr
 - Tested in game on LarpCity v1.3.1 and on VIctory Bogdy v2.5.0, both with game build 1.0.2.1: all five games, real-cash bets and payouts, saving and
   reloading, and the cash limits. The tests set the player's own saves aside and restored them byte-for-byte after
   every run.
-- VODKA v0.7.6: the patched runtime builds cleanly, but ScamDuel has not been played on it yet.
+- VODKA v0.7.6: tested in game (all five games) with the release installer, which was tested the same way on
+  LarpCity and VIctory Bogdy: install, play, uninstall, with the original runtime back byte-for-byte each time.
 - Not tested: other versions of these runtimes, other game builds, and other forks. The game addresses ScamDuel uses are checked
   against build 1.0.2.1 before any call, and anything that doesn't match is left alone.
 

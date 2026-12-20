@@ -1,0 +1,21 @@
+[package]
+name = "scamduel-installer"
+description = "Installs ScamDuel into a LarpCity, VIctory Bogdy or VODKA install, and takes it out again."
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone project: not part of any workspace.
+[workspace]
+
+[[bin]]
+name = "ScamDuel-Setup"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+strip = true
